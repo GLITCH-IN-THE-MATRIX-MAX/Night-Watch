@@ -112,11 +112,18 @@ function createGeminiProvider(
   };
 }
 
-function createAnthropicProvider(apiKey: string, model: string): ProviderEntry {
+function createAnthropicMessagesProvider(
+  name: string,
+  baseUrl: string,
+  apiKey: string,
+  model: string,
+): ProviderEntry {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const endpoint = cleanBase.endsWith('/v1/messages') ? cleanBase : `${cleanBase}/v1/messages`;
   return {
-    name: 'anthropic',
+    name,
     async call(systemPrompt: string, userPrompt: string, timeoutMs: number): Promise<string> {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -135,11 +142,14 @@ function createAnthropicProvider(apiKey: string, model: string): ProviderEntry {
 
       const text = await res.text();
       if (!res.ok) {
+        if (res.status === 429) {
+          throw new RateLimitProviderError(`${name} HTTP 429: ${text.slice(0, 200)}`);
+        }
         // Billing / auth failures (e.g., no credits) trip circuit breaker immediately.
         if (res.status === 400 || res.status === 401 || res.status === 402 || res.status === 403) {
-          throw new PermanentProviderError(`anthropic HTTP ${res.status}: ${text.slice(0, 200)}`);
+          throw new PermanentProviderError(`${name} HTTP ${res.status}: ${text.slice(0, 200)}`);
         }
-        throw new Error(`anthropic HTTP ${res.status}: ${text.slice(0, 200)}`);
+        throw new Error(`${name} HTTP ${res.status}: ${text.slice(0, 200)}`);
       }
 
       const data = JSON.parse(text) as {
@@ -147,7 +157,7 @@ function createAnthropicProvider(apiKey: string, model: string): ProviderEntry {
       };
       const out = data.content?.find((c) => c.type === 'text')?.text;
       if (typeof out !== 'string' || !out.trim()) {
-        throw new Error('anthropic returned empty content');
+        throw new Error(`${name} returned empty content`);
       }
       return out;
     },
@@ -328,7 +338,14 @@ function buildProvidersFromEnv(): ProviderEntry[] {
   if (geminiEntries.length > 0) byKey.set('gemini', geminiEntries);
 
   if (env.ANTHROPIC_API_KEY?.trim()) {
-    byKey.set('anthropic', [createAnthropicProvider(env.ANTHROPIC_API_KEY.trim(), anthropicModel)]);
+    byKey.set('anthropic', [
+      createAnthropicMessagesProvider(
+        'anthropic',
+        'https://api.anthropic.com',
+        env.ANTHROPIC_API_KEY.trim(),
+        anthropicModel,
+      ),
+    ]);
   }
 
   if (env.OPENAI_API_KEY?.trim()) {
@@ -342,38 +359,50 @@ function buildProvidersFromEnv(): ProviderEntry[] {
     ]);
   }
 
-  // Only enable Puku if an explicit http(s) base URL is configured; never guess a URL.
-  if (
-    env.PUKU_API_KEY?.trim() &&
-    env.PUKU_BASE_URL?.trim() &&
-    /^https?:\/\//i.test(env.PUKU_BASE_URL.trim())
-  ) {
-    const pukuModel = env.PUKU_MODEL?.trim() || 'default';
-    byKey.set('puku', [
-      createOpenAiCompatibleProvider(
-        'puku',
-        env.PUKU_BASE_URL.trim(),
-        env.PUKU_API_KEY.trim(),
-        pukuModel,
-      ),
-    ]);
+  // Puku AI uses Anthropic Messages API at https://api-cli.puku.sh/v1/messages (x-api-key).
+  const pukuKey = env.PUKU_API_KEY?.trim();
+  if (pukuKey) {
+    const pukuBase =
+      env.PUKU_AI_BASE_URL?.trim() || env.PUKU_BASE_URL?.trim() || 'https://api-cli.puku.sh';
+    const primaryPukuModel = env.PUKU_MODEL?.trim() || 'puku-ai-2.7';
+    const pukuEntries: ProviderEntry[] = [
+      createAnthropicMessagesProvider(`puku-${primaryPukuModel}`, pukuBase, pukuKey, primaryPukuModel),
+    ];
+    if (primaryPukuModel !== 'puku-ai-2.8') {
+      pukuEntries.push(
+        createAnthropicMessagesProvider('puku-puku-ai-2.8', pukuBase, pukuKey, 'puku-ai-2.8'),
+      );
+    }
+    byKey.set('puku', pukuEntries);
   }
 
-  // Put Gemini first by default so zero-credit Anthropic keys don't burn 1-2s on cold start.
+  // Put Gemini first (fast multi-key hedged pool), then Puku AI (independent provider), then Anthropic/OpenAI.
   // Set LLM_RESPECT_ORDER=1 to force LLM_FALLBACK_ORDER verbatim.
-  const defaultOrder = ['gemini', 'anthropic', 'openai', 'puku'];
-  const requested =
-    env.LLM_RESPECT_ORDER === '1' && env.LLM_FALLBACK_ORDER?.trim()
-      ? env.LLM_FALLBACK_ORDER.split(',')
-          .map((s) => s.trim().toLowerCase())
-          .filter(Boolean)
-      : defaultOrder;
-
+  const defaultOrder = ['gemini', 'puku', 'anthropic', 'openai'];
   const list: ProviderEntry[] = [];
-  const added = new Set<string>();
-  for (const name of [...requested, ...defaultOrder]) {
-    if (added.has(name)) continue;
-    added.add(name);
+  if (env.LLM_RESPECT_ORDER === '1' && env.LLM_FALLBACK_ORDER?.trim()) {
+    const requested = env.LLM_FALLBACK_ORDER.split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const added = new Set<string>();
+    for (const name of [...requested, ...defaultOrder]) {
+      if (added.has(name)) continue;
+      added.add(name);
+      const entries = byKey.get(name);
+      if (entries) list.push(...entries);
+    }
+    return list;
+  }
+
+  // Default resilient ordering: put TWO DIFFERENT clouds (Gemini key #1 + Puku AI) in Wave 1
+  // so a full Google outage OR a full Puku outage never stalls compilation, followed by
+  // Gemini keys #2/#3, Puku 2.8, and remaining fallbacks.
+  const gem = [...(byKey.get('gemini') ?? [])];
+  const puku = [...(byKey.get('puku') ?? [])];
+  if (gem.length > 0) list.push(gem.shift()!);
+  if (puku.length > 0) list.push(puku.shift()!);
+  list.push(...gem, ...puku);
+  for (const name of ['anthropic', 'openai']) {
     const entries = byKey.get(name);
     if (entries) list.push(...entries);
   }
