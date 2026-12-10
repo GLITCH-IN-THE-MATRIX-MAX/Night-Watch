@@ -89,7 +89,11 @@ export interface RulesEngine {
    * Evaluate the live ruleset for one money event that has reached pipeline step 4.
    * Pure and synchronous: no I/O, no clock reads, no mutation of `ctx`.
    */
-  evaluate(ruleset: CompiledRuleset, event: NwEvent, ctx: FactContext): RuleEvaluation;
+  evaluate(
+    ruleset: CompiledRuleset,
+    event: NwEvent,
+    ctx: FactContext,
+  ): RuleEvaluation;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -104,7 +108,10 @@ export interface RulesEngine {
  * independent of compiler behaviour.
  */
 export class StubRulesEngine implements RulesEngine {
-  async compileRuleset(ruleset: unknown, _timeoutMs: number): Promise<CompiledRuleset> {
+  async compileRuleset(
+    ruleset: unknown,
+    _timeoutMs: number,
+  ): Promise<CompiledRuleset> {
     return this.emptyRuleset(ruleset);
   }
 
@@ -124,7 +131,11 @@ export class StubRulesEngine implements RulesEngine {
     };
   }
 
-  evaluate(ruleset: CompiledRuleset, _event: NwEvent, _ctx: FactContext): RuleEvaluation {
+  evaluate(
+    ruleset: CompiledRuleset,
+    _event: NwEvent,
+    _ctx: FactContext,
+  ): RuleEvaluation {
     return {
       decision: ruleset.defaultDecision,
       reasonCodes: [ruleset.defaultReason],
