@@ -150,6 +150,24 @@ describe('gap timeout', () => {
     await h.session.submit(event(5)); // 2, 3, 4 missing -> three timers
     expect(performance.now() - started).toBeLessThan(1_000);
   });
+
+  it('expires a waiting event before executing it and replays its timeout to duplicates', async () => {
+    const h = harness({ gapTimeoutMs: 1500 });
+    const future = event(8);
+    const first = h.session.submit(future, performance.now() + 30);
+    const duplicate = h.session.submit(future);
+    const answer = await first;
+    expect(answer).toMatchObject({ status: 504, body: { error: 'REQUEST_TIMEOUT' } });
+    expect(await duplicate).toBe(answer);
+    expect(h.session.expectedSeq).toBe(2);
+    expect(h.order).toEqual([]);
+
+    for (let seq = 2; seq <= 7; seq++) await h.session.submit(event(seq));
+    expect(await h.session.submit(future)).toBe(answer);
+    await h.session.submit(event(9));
+    expect(h.order).toEqual([2, 3, 4, 5, 6, 7, 9]);
+    expect(h.session.history.map(({ seq }) => seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 9]);
+  });
 });
 
 describe('stale copies', () => {

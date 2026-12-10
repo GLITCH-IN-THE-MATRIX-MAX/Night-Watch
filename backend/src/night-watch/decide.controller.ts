@@ -9,6 +9,7 @@
 import { Controller, Get, HttpCode, Post, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 
+import { REQUEST_BUDGET_MS } from './domain/deadline.js';
 import { ApiError, MALFORMED_JSON } from './domain/errors.js';
 import { MalformedJsonError, parseLossless, serialiseBody } from './domain/json.js';
 import type { StoredResponse } from './domain/models.js';
@@ -27,6 +28,9 @@ export class DecideController {
 
   @Post('decide')
   async decide(@Req() request: Request, @Res() response: Response): Promise<void> {
+    const deadline = typeof response.locals.requestDeadline === 'number'
+      ? response.locals.requestDeadline
+      : performance.now() + REQUEST_BUDGET_MS;
     let status = 200;
     let body: unknown;
 
@@ -43,7 +47,7 @@ export class DecideController {
       }
 
       const event = validateEvent(parsed);
-      const answer: StoredResponse = await this.sessions.handle(event);
+      const answer: StoredResponse = await this.sessions.handle(event, deadline);
       status = answer.status;
       body = answer.body;
     } catch (error) {

@@ -8,6 +8,7 @@
  * different from carrying an empty `facts` object.
  */
 
+import { assertRequestTime } from '../domain/deadline.js';
 import { toBigInt } from '../domain/json.js';
 import {
   type Decision,
@@ -39,6 +40,8 @@ export interface PipelineDeps {
   rulesEngine: RulesEngine;
   /** Processed events of this night in seq order, excluding the current one. */
   history: readonly NwEvent[];
+  /** Absolute monotonic deadline for applying state changes. */
+  deadline?: number;
 }
 
 function amountOf(event: NwEvent): bigint {
@@ -58,6 +61,8 @@ function counterpartyAccountOf(event: NwEvent): string | null {
  */
 export function runMoneyPipeline(event: NwEvent, deps: PipelineDeps): Readonly<DecisionBody> {
   const { ledger, ruleset, rulesEngine, history } = deps;
+  const deadline = deps.deadline ?? Infinity;
+  assertRequestTime(deadline);
   const accountId = event.raw.account_id as string;
   const amount = amountOf(event);
 
@@ -117,15 +122,14 @@ export function runMoneyPipeline(event: NwEvent, deps: PipelineDeps): Readonly<D
   // --- Step 5: hold capacity ----------------------------------------------------------
   // matched_rules and facts stay exactly as the rule engine produced them; only the
   // decision and the reason codes change, and the counter is not incremented.
-  if (decision === 'HOLD') {
-    if (ledger.capacityExhaustedAt(event.ts)) {
-      decision = 'APPROVE';
-      reasonCodes = [REASON_HOLD_CAPACITY_EXCEEDED];
-      explanation = explainCapacityExceeded(matchedRules, facts);
-    } else {
-      ledger.consumeCapacityAt(event.ts);
-    }
+  if (decision === 'HOLD' && ledger.capacityExhaustedAt(event.ts)) {
+    decision = 'APPROVE';
+    reasonCodes = [REASON_HOLD_CAPACITY_EXCEEDED];
+    explanation = explainCapacityExceeded(matchedRules, facts);
   }
+
+  assertRequestTime(deadline);
+  if (decision === 'HOLD') ledger.consumeCapacityAt(event.ts);
 
   // --- Step 6: freeze -----------------------------------------------------------------
   // At most one FREEZE action, and only when the *final* decision is DECLINE.

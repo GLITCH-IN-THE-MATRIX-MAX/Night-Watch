@@ -13,6 +13,7 @@ import { NestFactory } from '@nestjs/core';
 import express from 'express';
 
 import { AppModule } from './app.module.js';
+import { REQUEST_BUDGET_MS } from './night-watch/domain/deadline.js';
 
 async function bootstrap(): Promise<void> {
   // Nest's JSON body parser is switched off entirely. Left on, it answers malformed JSON
@@ -24,6 +25,7 @@ async function bootstrap(): Promise<void> {
   });
   app.use((req: express.Request, res: express.Response, next: express.NextFunction) => {
     const start = performance.now();
+    res.locals.requestDeadline = start + REQUEST_BUDGET_MS;
     res.once('finish', () => {
       console.log(JSON.stringify({
         method: req.method,

@@ -9,6 +9,7 @@ export const UNKNOWN_ACCOUNT = 'UNKNOWN_ACCOUNT';
 export const PAYLOAD_MISMATCH = 'PAYLOAD_MISMATCH';
 export const STALE_SEQ = 'STALE_SEQ';
 export const COMPILATION_FAILED = 'COMPILATION_FAILED';
+export const REQUEST_TIMEOUT = 'REQUEST_TIMEOUT';
 
 export type ErrorCode =
   | typeof MALFORMED_JSON
@@ -19,7 +20,8 @@ export type ErrorCode =
   | typeof UNKNOWN_ACCOUNT
   | typeof PAYLOAD_MISMATCH
   | typeof STALE_SEQ
-  | typeof COMPILATION_FAILED;
+  | typeof COMPILATION_FAILED
+  | typeof REQUEST_TIMEOUT;
 
 export const STATUS_FOR_CODE: Readonly<Record<ErrorCode, number>> = {
   [MALFORMED_JSON]: 400,
@@ -31,6 +33,7 @@ export const STATUS_FOR_CODE: Readonly<Record<ErrorCode, number>> = {
   [PAYLOAD_MISMATCH]: 409,
   [STALE_SEQ]: 409,
   [COMPILATION_FAILED]: 422,
+  [REQUEST_TIMEOUT]: 504,
 };
 
 /** A rejection that maps straight onto an HTTP status and a `{"error": CODE}` body. */

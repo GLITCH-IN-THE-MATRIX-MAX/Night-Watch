@@ -60,3 +60,36 @@ describe('concurrent SESSION_START', () => {
     manager.disposeAll();
   });
 });
+
+describe('request deadline', () => {
+  it('keeps the previous ruleset when an in-flight update finishes after the deadline', async () => {
+    const rules = new StubRulesEngine();
+    const manager = new SessionManager(rules);
+    await manager.handle(validateEvent(start));
+    type Ruleset = ReturnType<StubRulesEngine['emptyRuleset']>;
+    let finish!: (ruleset: Ruleset) => void;
+    const pending = new Promise<Ruleset>((resolve) => { finish = resolve; });
+    vi.spyOn(rules, 'compileRuleset').mockReturnValueOnce(pending);
+    const update = validateEvent({
+      type: 'RULES_UPDATE', session_id: start.session_id, seq: 2,
+      ts: '2026-12-10T21:00:01+06:00', received_at: '2026-12-10T21:00:01+06:00',
+      rules: { ...start.config.rules, version: 'R2' },
+    });
+    try {
+      const expired = await manager.handle(update, performance.now() + 40);
+      expect(expired).toMatchObject({ status: 504, body: { error: 'REQUEST_TIMEOUT' } });
+      finish(rules.emptyRuleset(update.raw.rules));
+      const end = validateEvent({
+        type: 'SESSION_END', session_id: start.session_id, seq: 3,
+        ts: '2026-12-10T21:00:02+06:00', received_at: '2026-12-10T21:00:02+06:00',
+      });
+      expect(await manager.handle(end)).toMatchObject({ status: 200 });
+      expect(manager.get(start.session_id)?.ruleset.version).toBe('R1');
+      expect(manager.get(start.session_id)?.history.map(({ seq }) => seq)).toEqual([1, 3]);
+      expect(await manager.handle(update)).toEqual(expired);
+    } finally {
+      finish(rules.emptyRuleset(update.raw.rules));
+      manager.disposeAll();
+    }
+  });
+});

@@ -8,6 +8,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { beforeDeadline } from '../domain/deadline.js';
 
 export interface LlmClient {
   completeJson(systemPrompt: string, userPrompt: string, timeoutMs: number): Promise<string>;
@@ -86,7 +87,7 @@ function createGeminiProvider(
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
           generationConfig,
         }),
-        signal: AbortSignal.timeout(Math.max(500, timeoutMs)),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       const text = await res.text();
@@ -137,7 +138,7 @@ function createAnthropicMessagesProvider(
           system: systemPrompt,
           messages: [{ role: 'user', content: userPrompt }],
         }),
-        signal: AbortSignal.timeout(Math.max(500, timeoutMs)),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       const text = await res.text();
@@ -189,7 +190,7 @@ function createOpenAiCompatibleProvider(
             { role: 'user', content: userPrompt },
           ],
         }),
-        signal: AbortSignal.timeout(Math.max(500, timeoutMs)),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       const text = await res.text();
@@ -238,7 +239,10 @@ export class FallbackLlmClient implements LlmClient {
     }
 
     const now = performance.now();
-    const deadline = now + Math.max(500, timeoutMs);
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1) {
+      throw new Error('LLM compilation budget exhausted');
+    }
+    const deadline = now + timeoutMs;
 
     // Try active providers first; if all are circuit-broken, still try them as last resort.
     const active = this.providers.filter((p) => (this.disabledUntil.get(p.name) ?? 0) <= now);
@@ -248,7 +252,15 @@ export class FallbackLlmClient implements LlmClient {
 
     const runProvider = async (provider: ProviderEntry, sliceMs: number): Promise<string> => {
       try {
-        return await provider.call(systemPrompt, userPrompt, sliceMs);
+        const started = performance.now();
+        const providerDeadline = Math.min(started + sliceMs, deadline);
+        const remaining = Math.floor(providerDeadline - started);
+        if (remaining < 1) throw new Error('Provider budget exhausted');
+        return await beforeDeadline(
+          provider.call(systemPrompt, userPrompt, remaining),
+          providerDeadline,
+          () => new Error('Provider request timed out'),
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${provider.name}: ${msg}`);
@@ -265,7 +277,8 @@ export class FallbackLlmClient implements LlmClient {
     // of the budget so neither gets prematurely aborted while still leaving room for Wave 2
     // if both fail fast (e.g. HTTP 503/429).
     if (ordered.length >= 2) {
-      const wave1Slice = Math.max(2000, Math.floor((deadline - performance.now()) * 0.85));
+      const remaining = Math.floor(deadline - performance.now());
+      const wave1Slice = Math.min(remaining, Math.max(2000, Math.floor(remaining * 0.85)));
       try {
         return await Promise.any([
           runProvider(ordered[0], wave1Slice),
@@ -283,10 +296,7 @@ export class FallbackLlmClient implements LlmClient {
       if (remaining <= 150) break;
 
       const slotsLeft = ordered.length - i;
-      const sliceMs =
-        slotsLeft > 1
-          ? Math.max(1200, Math.floor(remaining / slotsLeft))
-          : Math.floor(remaining);
+      const sliceMs = Math.floor(Math.min(remaining, Math.max(1200, remaining / slotsLeft)));
 
       try {
         return await runProvider(provider, sliceMs);

@@ -209,7 +209,7 @@ export interface RuleSemantics {
 
 export interface CompiledRule extends RuleSemantics {
   id: string;
-  priority: number;
+  priority: number | bigint;
   enabled: boolean;
 }
 

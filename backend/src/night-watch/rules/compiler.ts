@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
+import { beforeDeadline } from '../domain/deadline.js';
 import { CompilationFailedError } from '../domain/errors.js';
 import { isJsonInteger, JsonFloat, parseLossless, serialiseBody, toBigInt } from '../domain/json.js';
 import {
@@ -174,9 +175,7 @@ export function parseAndValidateRuleSemantics(rawText: string): RuleSemantics {
 
 interface RawRuleInput {
   id: string;
-  priority: number;
-  /** Exact wire priority (preserving > 2^53 precision for sorting). */
-  exactPriority: bigint;
+  priority: number | bigint;
   enabled: boolean;
   text: string;
 }
@@ -200,16 +199,12 @@ function compareCodePoints(a: string, b: string): number {
   }
 }
 
-/** Sort enabled rules by exact priority ascending, ties by id in exact Unicode code-point order. */
-export function sortCompiledRules(
-  rules: readonly CompiledRule[],
-  exactPriorities?: ReadonlyMap<CompiledRule, bigint>,
-): CompiledRule[] {
+/** Sort enabled rules by priority ascending, ties by id in exact Unicode code-point order. */
+export function sortCompiledRules(rules: readonly CompiledRule[]): CompiledRule[] {
   return [...rules].sort((a, b) => {
-    const pa = exactPriorities?.get(a) ?? BigInt(Math.trunc(a.priority));
-    const pb = exactPriorities?.get(b) ?? BigInt(Math.trunc(b.priority));
-    if (pa < pb) return -1;
-    if (pa > pb) return 1;
+    const left = toBigInt(a.priority);
+    const right = toBigInt(b.priority);
+    if (left !== right) return left < right ? -1 : 1;
     return compareCodePoints(a.id, b.id);
   });
 }
@@ -229,11 +224,17 @@ export class RuleCompiler {
     const key = sha256Text(text);
     const hit = this.cache.get(key);
     if (hit) return hit;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new CompilationFailedError('Rule compilation budget exhausted');
+    }
 
+    const deadline = performance.now() + timeoutMs;
     const existing = this.inFlight.get(key);
-    if (existing) return existing;
+    if (existing) {
+      return beforeDeadline(existing, deadline, () => new CompilationFailedError('Rule compilation timed out'));
+    }
 
-    const task = this.compileWithRetry(text, timeoutMs)
+    const task = this.compileWithRetry(text, deadline)
       .then((semantics) => {
         this.cache.set(key, semantics);
         return semantics;
@@ -246,9 +247,8 @@ export class RuleCompiler {
     return task;
   }
 
-  private async compileWithRetry(text: string, timeoutMs: number): Promise<RuleSemantics> {
+  private async compileWithRetry(text: string, deadline: number): Promise<RuleSemantics> {
     const systemPrompt = getCompilerSystemPrompt();
-    const deadline = performance.now() + Math.max(500, timeoutMs);
 
     let lastError = '';
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -258,7 +258,11 @@ export class RuleCompiler {
       const userPrompt = buildUserPrompt(text, attempt === 0 ? undefined : lastError);
       let raw: string;
       try {
-        raw = await this.llm.completeJson(systemPrompt, userPrompt, remaining);
+        raw = await beforeDeadline(
+          this.llm.completeJson(systemPrompt, userPrompt, remaining),
+          deadline,
+          () => new CompilationFailedError('Rule compilation timed out'),
+        );
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
         // Provider-level failure already tried the fallback chain; don't burn retry on it.
@@ -267,6 +271,7 @@ export class RuleCompiler {
 
       try {
         const semantics = parseAndValidateRuleSemantics(raw);
+        if (performance.now() >= deadline) throw new CompilationFailedError('Rule compilation timed out');
         return semantics;
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
@@ -301,6 +306,7 @@ export class RuleCompiler {
 
   /** Compile a full ruleset concurrently, skipping disabled rules completely. */
   async compileRuleset(rawRuleset: unknown, timeoutMs: number): Promise<CompiledRuleset> {
+    const deadline = performance.now() + timeoutMs;
     if (!isPlainObject(rawRuleset)) {
       throw new CompilationFailedError('ruleset must be a JSON object');
     }
@@ -322,28 +328,25 @@ export class RuleCompiler {
       }
       enabledInputs.push({
         id: item.id,
-        priority: Number(item.priority),
-        exactPriority: toBigInt(item.priority),
+        priority: item.priority,
         enabled: true,
         text: item.text,
       });
     }
 
-    const exactPriorities = new Map<CompiledRule, bigint>();
     let compiledEnabled: CompiledRule[];
     try {
       compiledEnabled = await Promise.all(
         enabledInputs.map(async (input) => {
-          const semantics = await this.compileRuleText(input.text, timeoutMs);
+          const semantics = await this.compileRuleText(input.text, deadline - performance.now());
           const compiled: CompiledRule = {
             id: input.id,
             priority: input.priority,
             enabled: true,
             ...semantics,
           };
-          exactPriorities.set(compiled, input.exactPriority);
           // eslint-disable-next-line no-console
-          console.log(`[compiler] ${input.id} (p=${input.exactPriority}): ${serialiseBody(compiled)}`);
+          console.log(`[compiler] ${input.id} (p=${input.priority}): ${serialiseBody(compiled)}`);
           return compiled;
         }),
       );
@@ -352,7 +355,7 @@ export class RuleCompiler {
       throw new CompilationFailedError(err instanceof Error ? err.message : String(err));
     }
 
-    const ordered = sortCompiledRules(compiledEnabled, exactPriorities);
+    const ordered = sortCompiledRules(compiledEnabled);
     const reportedFacts: string[] = [];
     const referencedFacts = new Set<string>();
 

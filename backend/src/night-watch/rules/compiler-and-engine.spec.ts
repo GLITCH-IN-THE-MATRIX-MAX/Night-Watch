@@ -5,7 +5,7 @@ import { CompilationFailedError } from '../domain/errors.js';
 import type { NwEvent } from '../domain/models.js';
 import { parseTs } from '../domain/time.js';
 import { parseAndValidateRuleSemantics, RuleCompiler, stripCodeFences } from './compiler.js';
-import type { LlmClient } from './llm.js';
+import { FallbackLlmClient, type LlmClient } from './llm.js';
 import { RulesEngineImpl } from './rules-engine.js';
 
 function stubLlm(map: Record<string, string | string[]>): { client: LlmClient; calls: string[] } {
@@ -122,6 +122,66 @@ describe('RuleCompiler', () => {
         1000,
       ),
     ).rejects.toBeInstanceOf(CompilationFailedError);
+  });
+});
+
+describe('Compiler precision and deadlines', () => {
+  const valid = '{"when":{"all":[]},"then":{"decision":"APPROVE","reason":"NONE","freeze":false},"stop":true}';
+
+  it('preserves priority order beyond the safe integer limit', async () => {
+    const compiler = new RuleCompiler({ completeJson: async () => valid });
+    const result = await compiler.compileRuleset({
+      version: 'R-wide',
+      rules: [
+        { id: 'A', priority: 9_007_199_254_740_993n, enabled: true, text: 'higher' },
+        { id: 'Z', priority: 9_007_199_254_740_992n, enabled: true, text: 'lower' },
+      ],
+    }, 1000);
+    expect(result.ordered.map(({ id, priority }) => [id, priority])).toEqual([
+      ['Z', 9_007_199_254_740_992n],
+      ['A', 9_007_199_254_740_993n],
+    ]);
+  });
+
+  it('enforces each caller deadline when compilation for the same text is in flight', async () => {
+    let finish!: (value: string) => void;
+    const pending = new Promise<string>((resolve) => { finish = resolve; });
+    const compiler = new RuleCompiler({ completeJson: () => pending });
+    const first = compiler.compileRuleText('shared', 1000);
+    try {
+      await expect(compiler.compileRuleText('shared', 30)).rejects.toThrow('Rule compilation timed out');
+    } finally {
+      finish(valid);
+    }
+    await expect(first).resolves.toMatchObject({ stop: true });
+  });
+
+  it('caps hedged providers to the remaining budget even if a provider never settles', async () => {
+    const budgets: number[] = [];
+    const call = (_system: string, _rule: string, budget: number) => {
+      budgets.push(budget);
+      return new Promise<string>(() => undefined);
+    };
+    const client = new FallbackLlmClient([{ name: 'first', call }, { name: 'second', call }]);
+    await expect(client.completeJson('system', 'rule', 100)).rejects.toThrow('Provider request timed out');
+    expect(budgets).toHaveLength(2);
+    expect(budgets.every((budget) => budget > 0 && budget <= 100)).toBe(true);
+  });
+
+  it('caps sequential fallback timeout floors as well', async () => {
+    const budgets: number[] = [];
+    const reject = async () => { throw new Error('provider unavailable'); };
+    const respond = async (_system: string, _rule: string, budget: number) => {
+      budgets.push(budget);
+      return '{}';
+    };
+    const client = new FallbackLlmClient([
+      { name: 'first', call: reject }, { name: 'second', call: reject },
+      { name: 'third', call: respond }, { name: 'fourth', call: reject },
+    ]);
+    await expect(client.completeJson('system', 'rule', 400)).resolves.toBe('{}');
+    expect(budgets).toHaveLength(1);
+    expect(budgets[0]).toBeLessThanOrEqual(400);
   });
 });
 

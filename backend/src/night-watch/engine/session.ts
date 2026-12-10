@@ -14,7 +14,9 @@
  *     can always be told apart from a duplicate, and a duplicate from a fresh arrival.
  */
 
-import { ApiError, PAYLOAD_MISMATCH, STALE_SEQ } from '../domain/errors.js';
+import { performance } from 'node:perf_hooks';
+import { REQUEST_BUDGET_MS } from '../domain/deadline.js';
+import { ApiError, PAYLOAD_MISMATCH, REQUEST_TIMEOUT, STALE_SEQ } from '../domain/errors.js';
 import { canonicalPayload } from '../domain/json.js';
 import type { CompiledRuleset, NwEvent, StoredResponse } from '../domain/models.js';
 import { Ledger } from './ledger.js';
@@ -40,10 +42,12 @@ interface PendingSlot {
   readonly event: NwEvent;
   readonly canonical: string;
   readonly waiters: Deferred<StoredResponse>[];
+  readonly deadline: number;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 /** What the session needs in order to actually execute an event. */
-export type EventExecutor = (event: NwEvent, session: Session) => Promise<StoredResponse>;
+export type EventExecutor = (event: NwEvent, session: Session, deadline: number) => Promise<StoredResponse>;
 
 export class Session {
   readonly sessionId: string;
@@ -134,7 +138,7 @@ export class Session {
    * Everything up to the `await` is synchronous, so two concurrent deliveries can never
    * interleave inside the bookkeeping.
    */
-  submit(event: NwEvent): Promise<StoredResponse> {
+  submit(event: NwEvent, deadline = performance.now() + REQUEST_BUDGET_MS): Promise<StoredResponse> {
     const canonical = canonicalPayload(event.raw as Record<string, unknown>);
     const seq = event.seq;
 
@@ -160,9 +164,26 @@ export class Session {
     }
 
     const waiter = deferred<StoredResponse>();
-    this.pending.set(seq, { event, canonical, waiters: [waiter] });
+    const pending: PendingSlot = { event, canonical, waiters: [waiter], deadline };
+    this.pending.set(seq, pending);
+    pending.timer = setTimeout(() => this.expire(pending), Math.max(0, deadline - performance.now()));
     this.kickDispatcher();
     return waiter.promise;
+  }
+
+  private expire(slot: PendingSlot): void {
+    const { seq } = slot.event;
+    if (this.processed.has(seq)) return;
+    clearTimeout(slot.timer);
+    this.pending.delete(seq);
+    const answer: StoredResponse = {
+      status: 504,
+      body: Object.freeze({ error: REQUEST_TIMEOUT }),
+      canonical: slot.canonical,
+    };
+    this.processed.set(seq, answer);
+    for (const waiter of slot.waiters) waiter.resolve(answer);
+    this.kickDispatcher();
   }
 
   // -------------------------------------------------------------------------------------
@@ -178,7 +199,14 @@ export class Session {
   private async drain(): Promise<void> {
     try {
       for (;;) {
-        const slot = this.pending.get(this.nextExpectedSeq);
+        const seq = this.nextExpectedSeq;
+        // A request can expire while it is still waiting on an earlier gap.
+        if (this.processed.has(seq)) {
+          this.clearGapTimer();
+          this.nextExpectedSeq = seq + 1;
+          continue;
+        }
+        const slot = this.pending.get(seq);
         if (!slot) {
           // Blocked. Arm a timer for the missing seq if anything is still waiting.
           this.armGapTimer();
@@ -186,7 +214,10 @@ export class Session {
         }
 
         this.clearGapTimer();
-        const seq = this.nextExpectedSeq;
+        if (performance.now() >= slot.deadline) {
+          this.expire(slot);
+          continue;
+        }
         this.pending.delete(seq);
         // Stays reachable for the whole await, so a duplicate landing mid-execution joins
         // these waiters instead of queueing a slot nobody will ever drain.
@@ -194,8 +225,12 @@ export class Session {
 
         let response: StoredResponse;
         try {
-          response = await this.execute(slot.event, this);
+          response = await this.execute(slot.event, this, slot.deadline);
         } catch (error) {
+          if (error instanceof ApiError && error.code === REQUEST_TIMEOUT) {
+            this.expire(slot);
+            continue;
+          }
           // An unexpected failure must not strand the waiters or wedge the night. Answer
           // this event with a 500 and keep the sequence moving: one lost event is far
           // cheaper than a session that never advances again.
@@ -208,7 +243,10 @@ export class Session {
           };
         } finally {
           this.inFlight.delete(seq);
+          clearTimeout(slot.timer);
         }
+
+        if (this.processed.has(seq)) continue; // The HTTP deadline expired during execution.
 
         // Commit: store, append to history, advance. A duplicate that arrives from here on
         // replays this exact answer. The canonical payload comes from the slot, not from
@@ -266,5 +304,7 @@ export class Session {
   /** Release timers when a night is torn down. */
   dispose(): void {
     this.clearGapTimer();
+    for (const slot of this.pending.values()) clearTimeout(slot.timer);
+    for (const slot of this.inFlight.values()) clearTimeout(slot.timer);
   }
 }

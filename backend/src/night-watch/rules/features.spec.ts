@@ -97,6 +97,18 @@ describe('window edge inclusivity and missing group keys', () => {
     const newerEmptyMemo = ev('TRANSFER', -30, { account_id: 'A-1', amount: 200, memo: '' });
     expect(feat('f.last_memo', cur, [olderWithMemo, newerEmptyMemo])).toBe('');
   });
+
+  it('ignores extra fields even when they are published for another event type', () => {
+    const transfer = ev('TRANSFER', 0, { customer: cust(), account_id: 'A-1', device_id: 'D-1' });
+    const login = ev('LOGIN', -10, { customer: cust(), amount: 1_234 });
+    const cashout = ev('MFS_CASHOUT', -5, { customer: cust(), amount: 12_000, device_id: 'D-1' });
+    expect(feat('f.cust_amt_60m', transfer, [login])).toBe(0);
+    expect(feat('f.dev_big_60m', transfer, [cashout])).toBe(0);
+    expect(feat('f.dev_fail_30m', cashout, [login])).toBeNull();
+    const resolver = new FactResolver(cashout, { balanceBefore: 20_000n, fraudPayees: new Set(), history: [] });
+    expect(resolver.lookup('event.device_id')).toBeNull();
+    expect(resolver.lookup('event.amount')).toBe(12_000);
+  });
 });
 
 describe('every one of the 49 features', () => {

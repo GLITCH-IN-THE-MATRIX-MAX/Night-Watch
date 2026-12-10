@@ -7,12 +7,15 @@
  */
 
 import { Injectable } from '@nestjs/common';
+import { performance } from 'node:perf_hooks';
 
+import { assertRequestTime, beforeDeadline, REQUEST_BUDGET_MS } from '../domain/deadline.js';
 import {
   ApiError,
   COMPILATION_FAILED,
   CompilationFailedError,
   PAYLOAD_MISMATCH,
+  REQUEST_TIMEOUT,
   UNKNOWN_SESSION,
 } from '../domain/errors.js';
 import { canonicalPayload, toBigInt } from '../domain/json.js';
@@ -31,9 +34,6 @@ import { validateAccounts } from '../validation/validator.js';
 import { Ledger, accountsFromConfig } from './ledger.js';
 import { runMoneyPipeline } from './pipeline.js';
 import { Session } from './session.js';
-
-/** How long a ruleset may spend compiling, inside the event's own 8 s budget. */
-const COMPILE_TIMEOUT_MS = Number(process.env.COMPILE_TIMEOUT_MS ?? 5_500);
 
 function ack(): StoredResponse {
   return { status: 200, body: ACK_BODY, canonical: '' };
@@ -66,8 +66,8 @@ export class SessionManager {
    * SESSION_START is processed by this call directly, because the session it would be
    * queued on does not exist yet. Everything else goes through that session's sequencer.
    */
-  async handle(event: NwEvent): Promise<StoredResponse> {
-    if (event.type === SESSION_START) return this.handleSessionStart(event);
+  async handle(event: NwEvent, deadline = performance.now() + REQUEST_BUDGET_MS): Promise<StoredResponse> {
+    if (event.type === SESSION_START) return this.handleSessionStart(event, deadline);
 
     const session = this.sessions.get(event.sessionId);
     if (!session) throw new ApiError(UNKNOWN_SESSION);
@@ -76,14 +76,14 @@ export class SessionManager {
     // after the session is known and before the event takes a place in the order.
     validateAccounts(event, session.ledger.knownAccounts());
 
-    return session.submit(event);
+    return session.submit(event, deadline);
   }
 
   // -------------------------------------------------------------------------------------
   // SESSION_START
   // -------------------------------------------------------------------------------------
 
-  private async handleSessionStart(event: NwEvent): Promise<StoredResponse> {
+  private async handleSessionStart(event: NwEvent, deadline: number): Promise<StoredResponse> {
     const canonical = canonicalPayload(event.raw as Record<string, unknown>);
     const existing = this.sessions.get(event.sessionId);
 
@@ -97,7 +97,7 @@ export class SessionManager {
       // A SESSION_START under a seq this night has not answered yet. Hand it to the
       // sequencer like any other event. Creating a second session here would silently
       // replace a live night's ledger, history and freezes.
-      return existing.submit(event);
+      return existing.submit(event, deadline);
     }
 
     // A duplicate that lands while the first one is still compiling finds no session yet,
@@ -105,10 +105,10 @@ export class SessionManager {
     const inProgress = this.starting.get(event.sessionId);
     if (inProgress) {
       if (inProgress.canonical !== canonical) throw new ApiError(PAYLOAD_MISMATCH);
-      return inProgress.promise;
+      return beforeDeadline(inProgress.promise, deadline, () => new ApiError(REQUEST_TIMEOUT));
     }
 
-    const creation = this.createSession(event);
+    const creation = this.createSession(event, deadline);
     this.starting.set(event.sessionId, { canonical, promise: creation });
     try {
       return await creation;
@@ -117,7 +117,8 @@ export class SessionManager {
     }
   }
 
-  private async createSession(event: NwEvent): Promise<StoredResponse> {
+  private async createSession(event: NwEvent, deadline: number): Promise<StoredResponse> {
+    assertRequestTime(deadline);
     const config = event.raw.config as Record<string, unknown>;
     const ledger = new Ledger(
       accountsFromConfig(config),
@@ -128,7 +129,7 @@ export class SessionManager {
     let ruleset: CompiledRuleset;
     let response: StoredResponse;
     try {
-      ruleset = await this.rules.compileRuleset(config.rules, COMPILE_TIMEOUT_MS);
+      ruleset = await this.compileRuleset(config.rules, deadline);
       response = ack();
     } catch (error) {
       if (!(error instanceof CompilationFailedError)) throw error;
@@ -142,12 +143,13 @@ export class SessionManager {
       };
     }
 
+    assertRequestTime(deadline);
     const session = new Session({
       sessionId: event.sessionId,
       ledger,
       ruleset,
       gapTimeoutMs,
-      executor: (queued, owner) => this.execute(queued, owner),
+      executor: (queued, owner, requestDeadline) => this.execute(queued, owner, requestDeadline),
     });
     // A 422 takes its seq's turn and is cached just like a 200, unlike a 400.
     session.recordProcessed(event, response);
@@ -159,8 +161,9 @@ export class SessionManager {
   // Everything the dispatcher runs, strictly one event at a time per session
   // -------------------------------------------------------------------------------------
 
-  private async execute(event: NwEvent, session: Session): Promise<StoredResponse> {
-    if (event.type === RULES_UPDATE) return this.applyRulesUpdate(event, session);
+  private async execute(event: NwEvent, session: Session, deadline: number): Promise<StoredResponse> {
+    assertRequestTime(deadline);
+    if (event.type === RULES_UPDATE) return this.applyRulesUpdate(event, session, deadline);
     if (event.type === ANALYST_VERDICT) return this.applyVerdict(event, session);
 
     if (MONEY_EVENTS.has(event.type)) {
@@ -169,6 +172,7 @@ export class SessionManager {
         ruleset: session.ruleset,
         rulesEngine: this.rules,
         history: session.history,
+        deadline,
       });
       return { status: 200, body, canonical: '' };
     }
@@ -177,15 +181,29 @@ export class SessionManager {
     return ack();
   }
 
-  private async applyRulesUpdate(event: NwEvent, session: Session): Promise<StoredResponse> {
+  private async applyRulesUpdate(event: NwEvent, session: Session, deadline: number): Promise<StoredResponse> {
     try {
-      session.ruleset = await this.rules.compileRuleset(event.raw.rules, COMPILE_TIMEOUT_MS);
+      const compiled = await this.compileRuleset(event.raw.rules, deadline);
+      assertRequestTime(deadline);
+      session.ruleset = compiled;
       return ack();
     } catch (error) {
       if (!(error instanceof CompilationFailedError)) throw error;
+      assertRequestTime(deadline);
       // The previous ruleset stays in force after a failed update.
       return { status: 422, body: Object.freeze({ error: COMPILATION_FAILED }), canonical: '' };
     }
+  }
+
+  private compileRuleset(value: unknown, deadline: number): Promise<CompiledRuleset> {
+    assertRequestTime(deadline);
+    const configured = Number(process.env.COMPILE_TIMEOUT_MS ?? 5_500);
+    const budget = Number.isFinite(configured) && configured > 0 ? configured : 5_500;
+    return beforeDeadline(
+      this.rules.compileRuleset(value, Math.min(budget, deadline - performance.now())),
+      deadline,
+      () => new ApiError(REQUEST_TIMEOUT),
+    );
   }
 
   private applyVerdict(event: NwEvent, session: Session): StoredResponse {
