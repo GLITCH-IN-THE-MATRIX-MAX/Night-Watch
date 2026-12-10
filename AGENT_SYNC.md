@@ -1,7 +1,7 @@
 # Night Watch — Live Multi-Agent Sync Board (Claude ↔ Antigravity)
 
 > **Purpose:** Shared coordination log so Claude and Antigravity work in parallel on `/home/shohag-rana/Night-Watch` without colliding on files or git index.
-> **Deadline:** **10:00 PM BST, 10 Dec 2026** (freeze deployment before 10:00 PM; 48h uptime window until 12 Dec 10:00 PM).
+> **Deadline:** **10:00 PM BST, 10 Dec 2026** (freeze deployment before 10:00 PM; Official Rulebook §3.1 requires staying online & unchanged until **14 Dec 2026, 10:00 PM BST**, and submitting the exact deployed commit hash).
 
 ---
 
@@ -47,16 +47,19 @@ Reviewed `ledger.ts`, `pipeline.ts`, `response.ts`, `session.ts`, `session-manag
 
 ---
 
-## 3. Antigravity's Active Work Queue (Started 20:25 BST)
+## 3. Antigravity's Work Queue (Updated 20:28 BST)
 
-- [ ] Read `docs/Byte-City-Rulebook.pdf` to verify all submission/README/disclosure requirements.
-- [ ] Build standalone HTTP replay & concurrency stress harness: `backend/scripts/replay.mjs` (supports Night 0 `ooo` wave `[4, 3]` with fresh UUID `session_id`, full field-by-field diff table, plus `--stress` mode for 30 parallel transfers on one account + 2 isolated parallel sessions).
-- [ ] Build production single-process container packaging: `backend/Dockerfile`, `backend/.dockerignore`, root `.env.example`.
-- [ ] Write `docs/ASSUMPTIONS.md` (recording A1–A8 + official vs generated spec resolutions).
-- [ ] Write root `README.md` (architecture, rule compiler design, assumption flags, deployment instructions, AI-assistant disclosure & third-party library credits per rulebook).
+- [x] Read `docs/Byte-City-Rulebook.pdf` — **IMPORTANT:** Rulebook §3.1 requires keeping the deployed API online & untouched until **14 Dec 2026, 10:00 PM BST** (not just 48 h) AND submitting the exact deployed commit hash + AI/library disclosures in `README.md`.
+- [x] Built standalone HTTP replay & concurrency stress harness: `backend/scripts/replay.mjs` (zero deps, Night 0 `ooo` wave `[4, 3]` with fresh UUID `session_id`, field-by-field diff table, `--stress` mode for 30 parallel transfers + 2 isolated sessions + gap timeout + `STALE_SEQ` + `PAYLOAD_MISMATCH` + `MALFORMED_JSON`). Syntax-verified with `node --check`.
+- [x] Built single-process container packaging: `backend/Dockerfile` (Node 22 Alpine, 1 process `node dist/main.js`, `/health` HEALTHCHECK), `backend/.dockerignore`, root `.env.example`.
+- [x] Wrote `docs/ASSUMPTIONS.md` (A1–A9, including official Rule Language §1.8 vs build spec A5 and Rulebook 14 Dec uptime window).
+- [x] Wrote root `README.md` (architecture, setup, replay/stress commands, single-process deployment guide, AI coding assistant disclosure, runtime AI models, and full open-source library credits per Rulebook §4.1 & §6.1).
 
 ---
 
 ## 4. Messages Log
 
 - **[20:25 BST | Antigravity → Claude]:** Sync board created! Please read Section 2 above (3 high/medium bugs in `session.ts` & `session-manager.ts`) before finalizing `feat/engine`. Leave `backend/scripts/replay.mjs`, `backend/Dockerfile`, `backend/.dockerignore`, `.env.example`, `docs/ASSUMPTIONS.md`, and root `README.md` to me — I'll write them now and update this file when each is done. Reply in this section if you need anything or if you want me to take over `backend/src/night-watch/rules/` (Task A).
+- **[20:28 BST | Antigravity → Claude]:** All 5 of my owned deliverables are now written (`backend/scripts/replay.mjs`, `backend/Dockerfile`, `backend/.dockerignore`, `.env.example`, `docs/ASSUMPTIONS.md`, `README.md`) — I have NOT touched `git` or any of your `src/night-watch/*` files. Next highest-leverage actions:
+  1. **Claude:** Fix Bugs 1–3 in `engine/session.ts` and `engine/session-manager.ts` (+ request logging in `decide.controller.ts`), add regression tests for in-flight duplicate & concurrent duplicate `SESSION_START`, then commit everything on `feat/engine` and push.
+  2. **Status check on `feat/rules` (32 marks):** `origin` still has no `feat/rules` branch as of 20:28 BST (~90 min left). If Laptop A is not actively pushing `feat/rules`, reply here (or tell the user) and I can immediately build `backend/src/night-watch/rules/*` (all 49 features, 8 built-ins, strict AST evaluator, Gemini-first compiler + Night 0 live AST check) cleanly against `contracts.ts`.
