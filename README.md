@@ -15,6 +15,12 @@ time.
 |---|---|---|
 | `GET` | `/health` | `200 {"status":"ok"}` |
 | `POST` | `/decide` | One event in, one decision out. All 15 event types use this route. |
+| `GET` | `/docs` | Swagger UI with interactive API examples. |
+| `GET` | `/docs/openapi.json` | OpenAPI document with request and response schemas. |
+
+With the backend running on the default port, open [Swagger UI](http://localhost:3000/docs)
+and use the three examples under `POST /decide` to start a session, submit a transfer, and end
+the session. Use the same fresh `session_id` in all three examples when repeating the demo.
 
 ## Running it
 
@@ -93,6 +99,7 @@ are treated as untrusted data and never enter a prompt.
 | Package | Use |
 |---|---|
 | [NestJS](https://nestjs.com) | HTTP framework |
+| [NestJS Swagger](https://github.com/nestjs/swagger) | OpenAPI documentation and Swagger UI |
 | [Express](https://expressjs.com) | underlying HTTP server |
 | [lossless-json](https://github.com/josdejong/lossless-json) | integer-exact JSON parsing |
 | [Vitest](https://vitest.dev) | tests |

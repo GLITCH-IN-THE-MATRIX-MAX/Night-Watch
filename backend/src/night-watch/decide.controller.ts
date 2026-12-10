@@ -7,6 +7,14 @@
  */
 
 import { Controller, Get, HttpCode, Post, Req, Res } from '@nestjs/common';
+import {
+  ApiBody,
+  ApiConsumes,
+  ApiOkResponse,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 
 import { REQUEST_BUDGET_MS } from './domain/deadline.js';
@@ -14,19 +22,43 @@ import { ApiError, MALFORMED_JSON } from './domain/errors.js';
 import { MalformedJsonError, parseLossless, serialiseBody } from './domain/json.js';
 import type { StoredResponse } from './domain/models.js';
 import { SessionManager } from './engine/session-manager.js';
+import { decideError, decideReply, decideRequest } from './swagger.js';
 import { validateEvent } from './validation/validator.js';
 
 @Controller()
+@ApiTags('Night Watch')
 export class DecideController {
   constructor(private readonly sessions: SessionManager) {}
 
   @Get('health')
   @HttpCode(200)
+  @ApiOperation({ summary: 'Check service health' })
+  @ApiOkResponse({
+    description: 'The service is accepting requests.',
+    schema: {
+      type: 'object',
+      properties: { status: { type: 'string', enum: ['ok'] } },
+      required: ['status'],
+    },
+  })
   health(): { status: string } {
     return { status: 'ok' };
   }
 
   @Post('decide')
+  @ApiOperation({
+    summary: 'Process a banking event',
+    description:
+      'Events are processed in sequence within a session. To try the demo, send the three examples in order. Use a fresh session_id across all three examples to run it again.',
+  })
+  @ApiConsumes('application/json')
+  @ApiBody(decideRequest)
+  @ApiResponse(decideReply)
+  @ApiResponse(decideError(400, 'Malformed JSON or invalid event data.'))
+  @ApiResponse(decideError(409, 'Conflicting duplicate or stale sequence.'))
+  @ApiResponse(decideError(422, 'Ruleset compilation failed.'))
+  @ApiResponse(decideError(500, 'Unexpected processing error.'))
+  @ApiResponse(decideError(504, 'The event ran out of request time.'))
   async decide(@Req() request: Request, @Res() response: Response): Promise<void> {
     const deadline = typeof response.locals.requestDeadline === 'number'
       ? response.locals.requestDeadline

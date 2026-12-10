@@ -14,6 +14,7 @@ import express from 'express';
 
 import { AppModule } from './app.module.js';
 import { REQUEST_BUDGET_MS } from './night-watch/domain/deadline.js';
+import { setupSwagger } from './night-watch/swagger.js';
 
 async function bootstrap(): Promise<void> {
   // Nest's JSON body parser is switched off entirely. Left on, it answers malformed JSON
@@ -40,6 +41,7 @@ async function bootstrap(): Promise<void> {
     next();
   });
   app.use(express.raw({ type: () => true, limit: '4mb' }));
+  setupSwagger(app);
   app.enableShutdownHooks();
   const port = Number(process.env.PORT ?? 3000);
   await app.listen(port, '0.0.0.0');
