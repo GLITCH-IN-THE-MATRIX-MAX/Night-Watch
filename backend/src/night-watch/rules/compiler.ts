@@ -183,13 +183,26 @@ function sha256Text(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-/** Sort enabled rules by priority ascending, ties by id in plain Unicode code-point order. */
+function compareCodePoints(a: string, b: string): number {
+  const iterA = a[Symbol.iterator]();
+  const iterB = b[Symbol.iterator]();
+  for (;;) {
+    const nextA = iterA.next();
+    const nextB = iterB.next();
+    if (nextA.done && nextB.done) return 0;
+    if (nextA.done) return -1;
+    if (nextB.done) return 1;
+    const cpA = nextA.value.codePointAt(0)!;
+    const cpB = nextB.value.codePointAt(0)!;
+    if (cpA !== cpB) return cpA - cpB;
+  }
+}
+
+/** Sort enabled rules by priority ascending, ties by id in exact Unicode code-point order. */
 export function sortCompiledRules(rules: readonly CompiledRule[]): CompiledRule[] {
   return [...rules].sort((a, b) => {
     if (a.priority !== b.priority) return a.priority - b.priority;
-    if (a.id < b.id) return -1;
-    if (a.id > b.id) return 1;
-    return 0;
+    return compareCodePoints(a.id, b.id);
   });
 }
 

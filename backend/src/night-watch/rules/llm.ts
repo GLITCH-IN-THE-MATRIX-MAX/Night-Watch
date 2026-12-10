@@ -60,21 +60,30 @@ interface ProviderEntry {
 
 class PermanentProviderError extends Error {}
 
-function createGeminiProvider(name: string, apiKey: string, model: string): ProviderEntry {
+function createGeminiProvider(
+  name: string,
+  apiKey: string,
+  model: string,
+  disableThinking = false,
+): ProviderEntry {
   return {
     name,
     async call(systemPrompt: string, userPrompt: string, timeoutMs: number): Promise<string> {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const generationConfig: Record<string, unknown> = {
+        temperature: 0,
+        responseMimeType: 'application/json',
+      };
+      if (disableThinking) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           system_instruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: 0,
-            responseMimeType: 'application/json',
-          },
+          generationConfig,
         }),
         signal: AbortSignal.timeout(Math.max(500, timeoutMs)),
       });
@@ -250,10 +259,6 @@ export class FallbackLlmClient implements LlmClient {
 
 function buildProvidersFromEnv(): ProviderEntry[] {
   const env = process.env;
-  const rawGeminiModel = env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
-  // Guard against deprecated gemini-2.5-flash in local .env (returns 404 on new keys).
-  const geminiModel =
-    rawGeminiModel === 'gemini-2.5-flash' ? 'gemini-3.5-flash-lite' : rawGeminiModel;
   const anthropicModel = env.ANTHROPIC_MODEL?.trim() || 'claude-sonnet-4-6';
   const openaiModel = env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
 
@@ -261,17 +266,21 @@ function buildProvidersFromEnv(): ProviderEntry[] {
 
   const geminiEntries: ProviderEntry[] = [];
   if (env.GEMINI_API_KEY?.trim()) {
-    geminiEntries.push(createGeminiProvider('gemini-1', env.GEMINI_API_KEY.trim(), geminiModel));
-    if (geminiModel !== 'gemini-3.5-flash-lite') {
-      geminiEntries.push(
-        createGeminiProvider('gemini-1-lite', env.GEMINI_API_KEY.trim(), 'gemini-3.5-flash-lite'),
-      );
-    }
+    const k1 = env.GEMINI_API_KEY.trim();
+    geminiEntries.push(createGeminiProvider('gemini-1-lite', k1, 'gemini-3.5-flash-lite'));
   }
   if (env.GEMINI_API_KEY_2?.trim()) {
-    geminiEntries.push(
-      createGeminiProvider('gemini-2', env.GEMINI_API_KEY_2.trim(), 'gemini-3.5-flash-lite'),
-    );
+    const k2 = env.GEMINI_API_KEY_2.trim();
+    geminiEntries.push(createGeminiProvider('gemini-2-lite', k2, 'gemini-3.5-flash-lite'));
+  }
+  if (env.GEMINI_API_KEY?.trim()) {
+    const k1 = env.GEMINI_API_KEY.trim();
+    // Separate model pool immune to 3.5-flash-lite 503 spikes; thinkingBudget=0 keeps latency < 1s.
+    geminiEntries.push(createGeminiProvider('gemini-1-25flash', k1, 'gemini-2.5-flash', true));
+  }
+  if (env.GEMINI_API_KEY_2?.trim()) {
+    const k2 = env.GEMINI_API_KEY_2.trim();
+    geminiEntries.push(createGeminiProvider('gemini-2-3flash', k2, 'gemini-3-flash-preview'));
   }
   if (geminiEntries.length > 0) byKey.set('gemini', geminiEntries);
 

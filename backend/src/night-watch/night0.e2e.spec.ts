@@ -143,7 +143,7 @@ describe('Night 0 replay over HTTP', () => {
     }
 
     expect(answers.size).toBe(night.deliveries.length);
-  });
+  }, 15_000);
 
   it('matches every graded field and supplies a money-event explanation', () => {
     for (const delivery of night.deliveries) {
