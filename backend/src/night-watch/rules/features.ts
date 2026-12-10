@@ -5,10 +5,10 @@
  */
 
 import { isJsonInteger, narrow, toBigInt } from '../domain/json.js';
-import type { EventType, NwEvent } from '../domain/models.js';
+import type { NwEvent } from '../domain/models.js';
 import { minutesBetween } from '../domain/time.js';
 import {
-  getPath,
+  getScopedField,
   type FeatureFilter,
   type FeatureSpec,
 } from './keywords.js';
@@ -33,36 +33,35 @@ function sameKeyValue(a: unknown, b: unknown): boolean {
   return typeof a === typeof b && a === b;
 }
 
-function passesFilter(raw: Readonly<Record<string, unknown>>, filter?: FeatureFilter): boolean {
+function passesFilter(event: NwEvent, filter?: FeatureFilter): boolean {
   if (!filter) return true;
   switch (filter) {
     case 'success_false':
-      return raw.success === false;
+      return getScopedField(event, 'success') === false;
     case 'success_true':
-      return raw.success === true;
+      return getScopedField(event, 'success') === true;
     case 'amount_ge_10000': {
-      const amount = raw.amount;
+      const amount = getScopedField(event, 'amount');
       return isJsonInteger(amount) && toBigInt(amount) >= 10_000n;
     }
     case 'amount_le_100': {
-      const amount = raw.amount;
+      const amount = getScopedField(event, 'amount');
       return isJsonInteger(amount) && toBigInt(amount) <= 100n;
     }
     case 'first_seen_null':
-      return getPath(raw, 'counterparty.first_seen') === null;
+      return getScopedField(event, 'counterparty.first_seen') === null;
   }
 }
 
 function matchesEvent(
   spec: FeatureSpec,
-  raw: Readonly<Record<string, unknown>>,
-  type: EventType,
+  candidate: NwEvent,
   currentKeyVal: unknown,
 ): boolean {
-  if (!spec.eventTypes.has(type)) return false;
-  const candidateKey = getPath(raw, spec.groupKey);
+  if (!spec.eventTypes.has(candidate.type)) return false;
+  const candidateKey = getScopedField(candidate, spec.groupKey);
   if (candidateKey === null || !sameKeyValue(candidateKey, currentKeyVal)) return false;
-  return passesFilter(raw, spec.filter);
+  return passesFilter(candidate, spec.filter);
 }
 
 /**
@@ -75,7 +74,7 @@ export function computeFeature(
   event: NwEvent,
   history: readonly NwEvent[],
 ): unknown {
-  const keyValue = getPath(event.raw, spec.groupKey);
+  const keyValue = getScopedField(event, spec.groupKey);
   if (keyValue === null) {
     // Missing grouping key on the current event -> feature is missing (null), never 0.
     return null;
@@ -87,13 +86,12 @@ export function computeFeature(
   const candidates: NwEvent[] = [];
   for (const past of history) {
     if (lowerBound !== null && (past.ts < lowerBound || past.ts > now)) continue;
-    if (matchesEvent(spec, past.raw, past.type, keyValue)) {
+    if (matchesEvent(spec, past, keyValue)) {
       candidates.push(past);
     }
   }
 
-  const includeCurrent =
-    spec.includeCurrent && matchesEvent(spec, event.raw, event.type, keyValue);
+  const includeCurrent = spec.includeCurrent && matchesEvent(spec, event, keyValue);
 
   switch (spec.agg) {
     case 'count':
@@ -102,11 +100,11 @@ export function computeFeature(
     case 'sum': {
       let total = 0n;
       for (const candidate of candidates) {
-        const amount = candidate.raw.amount;
+        const amount = getScopedField(candidate, 'amount');
         if (isJsonInteger(amount)) total += toBigInt(amount);
       }
       if (includeCurrent) {
-        const amount = event.raw.amount;
+        const amount = getScopedField(event, 'amount');
         if (isJsonInteger(amount)) total += toBigInt(amount);
       }
       return narrow(total);
@@ -115,14 +113,14 @@ export function computeFeature(
     case 'max': {
       let best: bigint | null = null;
       for (const candidate of candidates) {
-        const amount = candidate.raw.amount;
+        const amount = getScopedField(candidate, 'amount');
         if (isJsonInteger(amount)) {
           const big = toBigInt(amount);
           if (best === null || big > best) best = big;
         }
       }
       if (includeCurrent) {
-        const amount = event.raw.amount;
+        const amount = getScopedField(event, 'amount');
         if (isJsonInteger(amount)) {
           const big = toBigInt(amount);
           if (best === null || big > best) best = big;
@@ -135,11 +133,11 @@ export function computeFeature(
       const valuePath = spec.valuePath!;
       const seen = new Set<string>();
       for (const candidate of candidates) {
-        const value = getPath(candidate.raw, valuePath);
+        const value = getScopedField(candidate, valuePath);
         if (value !== null) seen.add(distinctTag(value));
       }
       if (includeCurrent) {
-        const value = getPath(event.raw, valuePath);
+        const value = getScopedField(event, valuePath);
         if (value !== null) seen.add(distinctTag(value));
       }
       return seen.size;
@@ -149,7 +147,7 @@ export function computeFeature(
       // Take the single latest matching event; if it lacks the value, return null (never fall back).
       const latest = includeCurrent ? event : candidates[candidates.length - 1];
       if (!latest) return null;
-      return getPath(latest.raw, spec.valuePath!);
+      return getScopedField(latest, spec.valuePath!);
     }
 
     case 'mins_since': {

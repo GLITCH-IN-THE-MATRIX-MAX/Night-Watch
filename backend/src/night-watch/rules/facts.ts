@@ -26,6 +26,7 @@ import {
   FEATURE_REGISTRY,
   REPORTABLE_KEYWORDS,
   getPath,
+  getScopedField,
 } from './keywords.js';
 
 const GEO_MONEY_OUT: ReadonlySet<string> = new Set([TRANSFER, MFS_CASHOUT]);
@@ -132,9 +133,10 @@ export class FactResolver {
     if (typeof keyword !== 'string') return null;
 
     if (keyword.startsWith('event.')) {
-      // Only published event.* paths resolve; event.ts / event.seq / event.received_at -> null.
+      // Only published event.* paths that belong to this event.type resolve; unknown extra
+      // fields (e.g. merchant.category or card_id on a TRANSFER) and event.ts/seq/received_at -> null.
       if (!EVENT_FIELD_KEYWORDS.has(keyword)) return null;
-      return getPath(this.event.raw, keyword.slice('event.'.length));
+      return getScopedField(this.event, keyword.slice('event.'.length));
     }
 
     const featureSpec = FEATURE_REGISTRY.get(keyword);

@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
 import { CompilationFailedError } from '../domain/errors.js';
-import { isJsonInteger, JsonFloat, parseLossless, serialiseBody } from '../domain/json.js';
+import { isJsonInteger, JsonFloat, parseLossless, serialiseBody, toBigInt } from '../domain/json.js';
 import {
   DECISIONS,
   FRAUD_REASONS,
@@ -175,6 +175,8 @@ export function parseAndValidateRuleSemantics(rawText: string): RuleSemantics {
 interface RawRuleInput {
   id: string;
   priority: number;
+  /** Exact wire priority (preserving > 2^53 precision for sorting). */
+  exactPriority: bigint;
   enabled: boolean;
   text: string;
 }
@@ -198,10 +200,16 @@ function compareCodePoints(a: string, b: string): number {
   }
 }
 
-/** Sort enabled rules by priority ascending, ties by id in exact Unicode code-point order. */
-export function sortCompiledRules(rules: readonly CompiledRule[]): CompiledRule[] {
+/** Sort enabled rules by exact priority ascending, ties by id in exact Unicode code-point order. */
+export function sortCompiledRules(
+  rules: readonly CompiledRule[],
+  exactPriorities?: ReadonlyMap<CompiledRule, bigint>,
+): CompiledRule[] {
   return [...rules].sort((a, b) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
+    const pa = exactPriorities?.get(a) ?? BigInt(Math.trunc(a.priority));
+    const pb = exactPriorities?.get(b) ?? BigInt(Math.trunc(b.priority));
+    if (pa < pb) return -1;
+    if (pa > pb) return 1;
     return compareCodePoints(a.id, b.id);
   });
 }
@@ -315,11 +323,13 @@ export class RuleCompiler {
       enabledInputs.push({
         id: item.id,
         priority: Number(item.priority),
+        exactPriority: toBigInt(item.priority),
         enabled: true,
         text: item.text,
       });
     }
 
+    const exactPriorities = new Map<CompiledRule, bigint>();
     let compiledEnabled: CompiledRule[];
     try {
       compiledEnabled = await Promise.all(
@@ -331,8 +341,9 @@ export class RuleCompiler {
             enabled: true,
             ...semantics,
           };
+          exactPriorities.set(compiled, input.exactPriority);
           // eslint-disable-next-line no-console
-          console.log(`[compiler] ${input.id} (p=${input.priority}): ${serialiseBody(compiled)}`);
+          console.log(`[compiler] ${input.id} (p=${input.exactPriority}): ${serialiseBody(compiled)}`);
           return compiled;
         }),
       );
@@ -341,7 +352,7 @@ export class RuleCompiler {
       throw new CompilationFailedError(err instanceof Error ? err.message : String(err));
     }
 
-    const ordered = sortCompiledRules(compiledEnabled);
+    const ordered = sortCompiledRules(compiledEnabled, exactPriorities);
     const reportedFacts: string[] = [];
     const referencedFacts = new Set<string>();
 

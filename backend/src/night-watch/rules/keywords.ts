@@ -8,16 +8,23 @@
  */
 
 import {
+  ANALYST_VERDICT,
+  BENEFICIARY_ADD,
   BILL_PAY,
   CARD_TXN,
   DEVICE_CHANGE,
+  EVENT_TYPES,
   LOGIN,
   MFS_CASHOUT,
+  MONEY_EVENTS,
   OUT4,
   PASSWORD_RESET,
+  REMITTANCE_IN,
+  SALARY_CREDIT,
   SIM_SWAP,
   TRANSFER,
   type EventType,
+  type NwEvent,
 } from '../domain/models.js';
 
 // ---------------------------------------------------------------------------------------
@@ -66,6 +73,88 @@ export const EVENT_FIELD_LIST = [
 export const EVENT_FIELD_KEYWORDS: ReadonlySet<string> = new Set(EVENT_FIELD_LIST);
 if (EVENT_FIELD_KEYWORDS.size !== 36) {
   throw new Error(`expected 36 event fields, got ${EVENT_FIELD_KEYWORDS.size}`);
+}
+
+const ALL_EVENT_SET: ReadonlySet<EventType> = new Set(EVENT_TYPES);
+const CUSTOMER_EVENT_SET: ReadonlySet<EventType> = new Set([
+  LOGIN,
+  SIM_SWAP,
+  DEVICE_CHANGE,
+  PASSWORD_RESET,
+  BENEFICIARY_ADD,
+  TRANSFER,
+  MFS_CASHOUT,
+  CARD_TXN,
+  BILL_PAY,
+  SALARY_CREDIT,
+  REMITTANCE_IN,
+]);
+const MONEY_EVENT_SET: ReadonlySet<EventType> = new Set([...MONEY_EVENTS] as EventType[]);
+const GEO_EVENT_SET: ReadonlySet<EventType> = new Set([LOGIN, TRANSFER, MFS_CASHOUT]);
+const DEVICE_EVENT_SET: ReadonlySet<EventType> = new Set([LOGIN, PASSWORD_RESET, TRANSFER]);
+const TRANSFER_ONLY: ReadonlySet<EventType> = new Set([TRANSFER]);
+const MEMO_EVENT_SET: ReadonlySet<EventType> = new Set([TRANSFER, MFS_CASHOUT]);
+const MFS_ONLY: ReadonlySet<EventType> = new Set([MFS_CASHOUT]);
+const CARD_ONLY: ReadonlySet<EventType> = new Set([CARD_TXN]);
+const BILL_ONLY: ReadonlySet<EventType> = new Set([BILL_PAY]);
+const SALARY_ONLY: ReadonlySet<EventType> = new Set([SALARY_CREDIT]);
+const REMIT_ONLY: ReadonlySet<EventType> = new Set([REMITTANCE_IN]);
+const LOGIN_ONLY: ReadonlySet<EventType> = new Set([LOGIN]);
+const DEVICE_CHANGE_ONLY: ReadonlySet<EventType> = new Set([DEVICE_CHANGE]);
+const PASSWORD_RESET_ONLY: ReadonlySet<EventType> = new Set([PASSWORD_RESET]);
+const BENEFICIARY_ADD_ONLY: ReadonlySet<EventType> = new Set([BENEFICIARY_ADD]);
+const VERDICT_ONLY: ReadonlySet<EventType> = new Set([ANALYST_VERDICT]);
+
+/**
+ * Exact event-type scope for every published event field (without the `event.` prefix).
+ * Unknown extra fields on an event (e.g. `card_id` or `merchant.category` attached to a
+ * TRANSFER) are ignored during rule evaluation and history feature computation while
+ * remaining intact on `event.raw` for canonical payload identity.
+ */
+export const FIELD_SCOPE: ReadonlyMap<string, ReadonlySet<EventType>> = new Map<
+  string,
+  ReadonlySet<EventType>
+>([
+  ['type', ALL_EVENT_SET],
+  ['amount', MONEY_EVENT_SET],
+  ['account_id', MONEY_EVENT_SET],
+  ['customer.id', CUSTOMER_EVENT_SET],
+  ['customer.segment', CUSTOMER_EVENT_SET],
+  ['customer.age_band', CUSTOMER_EVENT_SET],
+  ['customer.account_age_days', CUSTOMER_EVENT_SET],
+  ['customer.last_active_days', CUSTOMER_EVENT_SET],
+  ['customer.avg_monthly_out', CUSTOMER_EVENT_SET],
+  ['customer.home_geo', CUSTOMER_EVENT_SET],
+  ['geo', GEO_EVENT_SET],
+  ['device_id', DEVICE_EVENT_SET],
+  ['rail', TRANSFER_ONLY],
+  ['memo', MEMO_EVENT_SET],
+  ['counterparty.account_id', TRANSFER_ONLY],
+  ['counterparty.bank', TRANSFER_ONLY],
+  ['counterparty.name', TRANSFER_ONLY],
+  ['counterparty.first_seen', TRANSFER_ONLY],
+  ['agent_id', MFS_ONLY],
+  ['card_id', CARD_ONLY],
+  ['merchant.id', CARD_ONLY],
+  ['merchant.category', CARD_ONLY],
+  ['merchant.country', CARD_ONLY],
+  ['entry_mode', CARD_ONLY],
+  ['biller_category', BILL_ONLY],
+  ['source', SALARY_ONLY],
+  ['source_country', REMIT_ONLY],
+  ['success', LOGIN_ONLY],
+  ['old_device_id', DEVICE_CHANGE_ONLY],
+  ['new_device_id', DEVICE_CHANGE_ONLY],
+  ['method', PASSWORD_RESET_ONLY],
+  ['beneficiary.account_id', BENEFICIARY_ADD_ONLY],
+  ['beneficiary.bank', BENEFICIARY_ADD_ONLY],
+  ['beneficiary.name', BENEFICIARY_ADD_ONLY],
+  ['ref_seq', VERDICT_ONLY],
+  ['verdict', VERDICT_ONLY],
+]);
+
+if (FIELD_SCOPE.size !== 36) {
+  throw new Error(`expected 36 scoped event fields, got ${FIELD_SCOPE.size}`);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -720,4 +809,14 @@ export function getPath(obj: unknown, path: string): unknown {
     if (current === null || current === undefined) return null;
   }
   return current;
+}
+
+/**
+ * Read a published event field ONLY if that field belongs to `event.type`'s schema.
+ * Unknown extra fields (e.g. `card_id` or `merchant.category` on a TRANSFER) return null.
+ */
+export function getScopedField(event: NwEvent, fieldPath: string): unknown {
+  const allowed = FIELD_SCOPE.get(fieldPath);
+  if (!allowed || !allowed.has(event.type)) return null;
+  return getPath(event.raw, fieldPath);
 }
