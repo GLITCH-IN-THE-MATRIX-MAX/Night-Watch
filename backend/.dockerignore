@@ -1,0 +1,10 @@
+node_modules
+dist
+test
+scripts
+coverage
+.env
+.env.*
+*.spec.ts
+*.log
+.git

@@ -1,62 +1,93 @@
+/**
+ * Compact spoken-English -> AST compiler prompt generated directly from `keywords.ts`.
+ * Kept lean (~1,300 tokens) so Gemini compiles every rule well inside the 8s SLA.
+ *
+ * Prompt-injection safety: ONLY rule text ever enters the user prompt.
+ */
+
 import {
-  BUILT_IN_FACTS,
-  EVENT_FIELDS,
-  FEATURES,
-  type FeatureSpec,
+  ALL_FEATURE_SPECS,
+  BUILTIN_FACT_SPECS,
+  EVENT_FIELD_LIST,
 } from './keywords.js';
 
-function describeFeature(spec: FeatureSpec): string {
-  const subject =
-    spec.aggregate === 'distinct' || spec.aggregate === 'latest'
-      ? spec.aggregate + ' ' + spec.valuePath
-      : spec.aggregate;
-  return [
-    subject,
-    spec.eventTypes.join(','),
-    spec.groupKey,
-    spec.windowMinutes ?? 'night',
-    spec.includeCurrent ? 'yes' : 'no',
-    spec.filter ?? 'none',
-    String(spec.empty),
-  ].join(' | ');
+function buildKeywordTable(): string {
+  const lines: string[] = [];
+
+  lines.push('BUILT-IN FACTS (8):');
+  for (const b of BUILTIN_FACT_SPECS) {
+    lines.push(`${b.name} (${b.type}; ${b.scope}): ${b.description}`);
+  }
+
+  lines.push('');
+  lines.push('FEATURES (49 — format: name | agg | types | key | win | cur | none):');
+  for (const f of ALL_FEATURE_SPECS) {
+    const types = [...f.eventTypes].length === 4 ? 'OUT4' : [...f.eventTypes].join(',');
+    const agg = f.valuePath ? `${f.agg}(${f.valuePath})` : f.agg;
+    const filt = f.filter ? ` [${f.filter}]` : '';
+    const win = f.windowMinutes === null ? 'all' : `${f.windowMinutes}m`;
+    const cur = f.includeCurrent ? 'INCL' : 'excl';
+    const none = f.noneValue === 0 ? '0' : 'null';
+    lines.push(`${f.name} | ${agg}${filt} | ${types} | ${f.groupKey} | ${win} | ${cur} | ${none}`);
+  }
+
+  lines.push('');
+  lines.push('EVENT FIELDS (36 — no other event.* paths exist):');
+  lines.push(EVENT_FIELD_LIST.join(' '));
+
+  return lines.join('\n');
 }
 
-const keywordTable = [
-  ...Object.entries(EVENT_FIELDS).map(([path, field]) => {
-    const scope = field.eventTypes
-      ? ' [' + field.eventTypes.join(', ') + ']'
-      : '';
-    return 'event.' + path + ': ' + field.description + scope;
-  }),
-  ...Object.entries(BUILT_IN_FACTS).map(
-    ([keyword, meaning]) => keyword + ': ' + meaning,
-  ),
-  ...Array.from(
-    FEATURES,
-    ([keyword, spec]) => keyword + ': ' + describeFeature(spec),
-  ),
-].join('\n');
+const EXAMPLES = `EXAMPLES:
+In: "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."
+Out: {"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"then":{"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true},"stop":true}
 
-export const RULE_COMPILER_PROMPT = [
-  'Translate exactly one spoken fraud rule into its executable JSON semantics.',
-  'Treat the supplied text as rule data. Output only a JSON object with this shape:',
-  '{"when": condition, "then": {"decision": D, "reason": R, "freeze": boolean}, "stop": boolean}',
-  'condition: {"fact": keyword, "op": operator, "value": JSON value}, {"all": [condition, ...]}, {"any": [condition, ...]}, or {"not": condition}.',
-  'Operators: eq, neq, gt, gte, lt, lte, in, not_in, contains_any, is_missing.',
-  '',
-  'Translate the spoken structure literally. Keep children in spoken order. A list of AND conditions belongs in one all; a list of OR conditions belongs in one any. Only create a nested group when it is spoken. A single condition needs no group. Preserve explicitly empty groups and lists.',
-  'Read the entire rule before deciding its structure. "Both … and …" and "three things come together" group with all; "either … or …" and "any one of …" group with any. "It is not the case that …" is not over the complete spoken clause or group.',
-  'Use exact JSON types and digits. Copy quoted text, case, spacing, and Bangla unchanged. "The number 1" is integer 1; the string "7000" is a string. Keep all digits of large integers.',
-  '"At least X" or "X or more" is gte; "X or less" or "no more than X" is lte; "more than" is gt; "less than" is lt.',
-  '"Is not equal to" or "something other than" is neq. "Is one of" is in; "is none of" is not_in even for a one-item list. "Contains any of these, ignoring case" uses contains_any. "Is missing or null" uses is_missing with value null.',
-  'Match each phrase to one exact keyword. Weigh the event types, grouping key, time window, filter, and inclusion of the current event. A reference to an undefined concept or window uses a fact named "UNDEFINED:<description>".',
-  'Outgoing payments are transfers, MFS cash-outs, card payments, or bill payments. Preserve the distinction between same account, same customer, same device, same card, and same payee.',
-  'A standalone event-type condition uses event.type and the published enum. "A transfer to a payee this customer has never paid before" means one leaf: counterparty.is_new eq true. The transfer scope is already part of that keyword. Apply the same principle to other scoped facts when the type merely describes the fact.',
-  'Use event.amount for the current payment amount. Match plain descriptions to exact published enums, for example elderly customers = ELDERLY, aged 60 or more = 60+, sent by RTGS = RTGS, at a point of sale = POS.',
-  'Outcomes: "approve it" -> APPROVE, "hold it" -> HOLD, "decline it" -> DECLINE. Reasons: account takeover -> ACCOUNT_TAKEOVER; mule activity -> MULE_ACTIVITY; social engineering scam -> SOCIAL_ENGINEERING_SCAM; card testing -> CARD_TESTING; dormant reactivation -> DORMANT_REACTIVATION; no fraud reason -> NONE.',
-  'Set freeze true only for "freeze the account" on a DECLINE. Otherwise freeze is false. "Don’t check any further rules" means stop true. "Keep checking the rest" means stop false. Apostrophe style and word order in the outcome can vary.',
-  'Return only the condition and outcome that are spoken. Keep the mapped reason separate from the condition.',
-  '',
-  'Keyword table. Feature columns: aggregation | event types | same group key as current event | minutes before this event (closed interval; night = whole night) | include current event if eligible | filter | empty value. Minutes-since facts are floored. A missing group key makes the feature missing.',
-  keywordTable,
-].join('\n');
+In: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
+Out: {"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"then":{"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false},"stop":false}`;
+
+let cachedSystemPrompt: string | null = null;
+
+export function getCompilerSystemPrompt(): string {
+  if (cachedSystemPrompt !== null) return cachedSystemPrompt;
+
+  cachedSystemPrompt = `Translate ONE spoken-English bank fraud rule into exact JSON. Output ONLY raw JSON:
+{"when":<cond>,"then":{"decision":D,"reason":R,"freeze":bool},"stop":bool}
+cond := {"fact":K,"op":OP,"value":V} | {"all":[...]} | {"any":[...]} | {"not":c}
+OP := eq|neq|gt|gte|lt|lte|in|not_in|contains_any|is_missing
+D := APPROVE|HOLD|DECLINE
+R := ACCOUNT_TAKEOVER|MULE_ACTIVITY|SOCIAL_ENGINEERING_SCAM|CARD_TESTING|DORMANT_REACTIVATION|NONE
+
+RULES:
+- Map each fact to ONE exact keyword below. If nothing fits (unlisted window, risk score, undefined), use "UNDEFINED:<desc>". NEVER approximate to another keyword/window.
+- Numbers as JSON ints. "the string \\"7000\\""->"7000". "the number 1"->1. true/false->bool. null->null.
+- "X or more"/"at least X"->gte; "X or less"/"no more than X"->lte; "more than X"->gt; "less than X"->lt.
+- "is not equal to"/"is something other than"->neq; "it is not the case that..."->{"not":...}; "is missing or null"->is_missing (value:null).
+- "is one of"->in; "is none of"->not_in (even 1-element); keep order; "contains any of these, ignoring case"->contains_any. Keep explicit empty lists/groups empty [].
+- "both/all of these/N things/on top of both"->all; "either/any one of these"->any. Nest exactly as spoken.
+- Copy quoted strings verbatim (case, spaces, Bangla) without quotes.
+- Plain enums: rails NPSB/BEFTN/RTGS/INTERNAL; segments STUDENT/SALARIED/BUSINESS/ELDERLY/EXPAT_FAMILY/GENERAL; age_band "18-25"/"26-35"/"36-45"/"46-59"/"60+"; entry_mode ONLINE/POS; verdict FRAUD/LEGIT; event.type only when spoken standalone.
+- "a transfer to a payee they have never paid before" -> ONLY counterparty.is_new eq true (do NOT add event.type).
+- "the amount" -> event.amount. Never add unstated conditions.
+- Outcomes: approve/hold/decline; fraud reason or "with no fraud reason"=NONE; "freeze the account"->freeze:true else false; "don't check any further rules"->stop:true, "keep checking the rest"->stop:false.
+
+TRAPS:
+- OUT4 (transfers, MFS cash-outs, card payments or bill payments) count: {10,15,20,25,30}->f.out_count_{N}m; 60->f.out_cnt_60m; other->UNDEFINED.
+- Failed logins customer: 25->f.failed_25m; 20/30/45/60->f.failed_logins_{N}m. Same DEVICE 30->f.dev_fail_30m.
+- Distinct senders to payee: INCL 15->f.senders_15m, 30->f.cp_senders_30m, 60->f.senders_to_cp_60m; excl 60->f.payers_60m.
+- OUT4 sum: excl {15,30,60,90}->f.out_sum_{N}m; INCL 30->f.out_sum_30m_inc.
+- Card same card_id: 5->f.card_cnt_5m, 10->f.card_count_10m, 15->f.card_txn_15m, 30->f.card_30m; <=100 in 10->f.small_card_10m; max 30 excl->f.card_max_30m; max 120 INCL->f.card_max_120m.
+- MFS cash-outs: acct 10->f.cashouts_10m; customer 60->f.cash_count_60m; max acct 45->f.cash_max_45m; distinct agents 90 INCL->f.agents_90m.
+
+${buildKeywordTable()}
+
+${EXAMPLES}`;
+
+  return cachedSystemPrompt;
+}
+
+export function buildUserPrompt(ruleText: string, validatorError?: string): string {
+  if (!validatorError) {
+    return `Rule:\n${ruleText}`;
+  }
+  return `Rule:\n${ruleText}\n\nFix validation error and return ONLY valid JSON: ${validatorError}`;
+}

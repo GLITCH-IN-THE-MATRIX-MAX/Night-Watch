@@ -1,381 +1,723 @@
+/**
+ * The complete keyword table: 36 event fields, 8 built-in facts, 49 features.
+ *
+ * This file is the single source of truth shared by the feature engine, the fact resolver,
+ * and the LLM compiler prompt generator so the prompt and evaluator can never disagree.
+ *
+ * See docs/SPEC_REFERENCE.md sections 8.4, 9, 10, and 11.
+ */
+
 import {
-  ANALYST_VERDICT,
-  BENEFICIARY_ADD,
   BILL_PAY,
   CARD_TXN,
   DEVICE_CHANGE,
   LOGIN,
   MFS_CASHOUT,
-  MONEY_EVENTS,
   OUT4,
   PASSWORD_RESET,
-  REMITTANCE_IN,
-  SALARY_CREDIT,
   SIM_SWAP,
   TRANSFER,
-  type NwEvent,
+  type EventType,
 } from '../domain/models.js';
 
-const customerEvents = [
-  ...MONEY_EVENTS,
-  LOGIN,
-  DEVICE_CHANGE,
-  PASSWORD_RESET,
-  SIM_SWAP,
-  BENEFICIARY_ADD,
+// ---------------------------------------------------------------------------------------
+// 1. Event fields (36) — readable by rules, NEVER echoed in `facts`
+// ---------------------------------------------------------------------------------------
+
+export const EVENT_FIELD_LIST = [
+  'event.type',
+  'event.amount',
+  'event.account_id',
+  'event.customer.id',
+  'event.customer.segment',
+  'event.customer.age_band',
+  'event.customer.account_age_days',
+  'event.customer.last_active_days',
+  'event.customer.avg_monthly_out',
+  'event.customer.home_geo',
+  'event.geo',
+  'event.device_id',
+  'event.rail',
+  'event.memo',
+  'event.counterparty.account_id',
+  'event.counterparty.bank',
+  'event.counterparty.name',
+  'event.counterparty.first_seen',
+  'event.agent_id',
+  'event.card_id',
+  'event.merchant.id',
+  'event.merchant.category',
+  'event.merchant.country',
+  'event.entry_mode',
+  'event.biller_category',
+  'event.source',
+  'event.source_country',
+  'event.success',
+  'event.old_device_id',
+  'event.new_device_id',
+  'event.method',
+  'event.beneficiary.account_id',
+  'event.beneficiary.bank',
+  'event.beneficiary.name',
+  'event.ref_seq',
+  'event.verdict',
+] as const;
+
+export const EVENT_FIELD_KEYWORDS: ReadonlySet<string> = new Set(EVENT_FIELD_LIST);
+if (EVENT_FIELD_KEYWORDS.size !== 36) {
+  throw new Error(`expected 36 event fields, got ${EVENT_FIELD_KEYWORDS.size}`);
+}
+
+// ---------------------------------------------------------------------------------------
+// 2. Built-in facts (8)
+// ---------------------------------------------------------------------------------------
+
+export interface BuiltinFactSpec {
+  readonly name: string;
+  readonly type: 'int' | 'bool';
+  readonly description: string;
+  readonly scope: string;
+}
+
+export const BUILTIN_FACT_SPECS: readonly BuiltinFactSpec[] = [
+  {
+    name: 'account.balance',
+    type: 'int',
+    description: 'Available balance of account_id just before this event',
+    scope: 'money-out',
+  },
+  {
+    name: 'txn.hour',
+    type: 'int',
+    description: 'Dhaka clock hour of event ts (0-23)',
+    scope: 'money-out',
+  },
+  {
+    name: 'txn.geo_is_home',
+    type: 'bool',
+    description: 'Whether event.geo equals customer.home_geo (exact)',
+    scope: 'TRANSFER, MFS_CASHOUT',
+  },
+  {
+    name: 'txn.amount_pct_of_monthly_avg',
+    type: 'int',
+    description: 'floor(amount * 100 / max(1, customer.avg_monthly_out))',
+    scope: 'money-out',
+  },
+  {
+    name: 'counterparty.is_new',
+    type: 'bool',
+    description: 'Whether the transfer payee has never been paid before (first_seen is null)',
+    scope: 'TRANSFER',
+  },
+  {
+    name: 'counterparty.first_seen_days',
+    type: 'int',
+    description: 'Days between counterparty.first_seen and Dhaka date of ts; missing if first_seen null',
+    scope: 'TRANSFER',
+  },
+  {
+    name: 'counterparty.confirmed_fraud',
+    type: 'bool',
+    description: 'Whether this transfer payee was marked confirmed fraud by an analyst verdict this night',
+    scope: 'TRANSFER',
+  },
+  {
+    name: 'counterparty.mins_since_beneficiary_add',
+    type: 'int',
+    description:
+      'Floor minutes since latest earlier BENEFICIARY_ADD of same customer.id with beneficiary.account_id == counterparty.account_id; missing if never',
+    scope: 'TRANSFER',
+  },
 ];
 
-interface EventField {
-  readonly description: string;
-  readonly eventTypes: readonly string[] | null;
+export const BUILTIN_FACT_KEYWORDS: ReadonlySet<string> = new Set(
+  BUILTIN_FACT_SPECS.map((b) => b.name),
+);
+if (BUILTIN_FACT_KEYWORDS.size !== 8) {
+  throw new Error(`expected 8 built-in facts, got ${BUILTIN_FACT_KEYWORDS.size}`);
 }
 
-function field(
-  description: string,
-  eventTypes: readonly string[] | null,
-): EventField {
-  return { description, eventTypes };
-}
+// ---------------------------------------------------------------------------------------
+// 3. Features (49) — data-driven registry
+// ---------------------------------------------------------------------------------------
 
-/** Paths are relative to the wire event. Their scope excludes extra fields on other event types. */
-export const EVENT_FIELDS: Readonly<Record<string, EventField>> = {
-  type: field('type of the current event, e.g. TRANSFER for a transfer', null),
-  amount: field('payment or credit amount in whole Taka', [...MONEY_EVENTS]),
-  account_id: field('the customer’s own account identifier', [...MONEY_EVENTS]),
-  'customer.id': field('customer identifier', customerEvents),
-  'customer.segment': field('customer segment, e.g. ELDERLY', customerEvents),
-  'customer.age_band': field('customer age band, e.g. 60+', customerEvents),
-  'customer.account_age_days': field(
-    'days since the account opened',
-    customerEvents,
-  ),
-  'customer.last_active_days': field(
-    'days since the customer’s last activity before tonight',
-    customerEvents,
-  ),
-  'customer.avg_monthly_out': field(
-    'customer’s average monthly outgoing amount in Taka',
-    customerEvents,
-  ),
-  'customer.home_geo': field(
-    'customer’s usual city or district',
-    customerEvents,
-  ),
-  geo: field('city or district where the event took place', [
-    TRANSFER,
-    MFS_CASHOUT,
-    LOGIN,
-  ]),
-  device_id: field('identifier of the device used', [
-    TRANSFER,
-    LOGIN,
-    PASSWORD_RESET,
-  ]),
-  rail: field('transfer rail: NPSB, BEFTN, RTGS, INTERNAL', [TRANSFER]),
-  memo: field('customer’s memo for this outgoing payment', [
-    TRANSFER,
-    MFS_CASHOUT,
-  ]),
-  'counterparty.account_id': field('payee’s account identifier', [TRANSFER]),
-  'counterparty.bank': field('payee’s bank', [TRANSFER]),
-  'counterparty.name': field('payee’s name', [TRANSFER]),
-  'counterparty.first_seen': field(
-    'date the customer first paid this payee, or null if never',
-    [TRANSFER],
-  ),
-  agent_id: field('MFS agent identifier', [MFS_CASHOUT]),
-  card_id: field('identifier of the card used', [CARD_TXN]),
-  'merchant.id': field('merchant identifier', [CARD_TXN]),
-  'merchant.category': field('what the merchant sells, e.g. GROCERY', [
-    CARD_TXN,
-  ]),
-  'merchant.country': field('merchant’s country, e.g. BD', [CARD_TXN]),
-  entry_mode: field('card entry mode: ONLINE or POS', [CARD_TXN]),
-  biller_category: field('kind of bill, e.g. ELECTRICITY', [BILL_PAY]),
-  source: field('who paid the salary', [SALARY_CREDIT]),
-  source_country: field('country the remittance came from', [REMITTANCE_IN]),
-  success: field('whether the login succeeded', [LOGIN]),
-  old_device_id: field('device before the device change', [DEVICE_CHANGE]),
-  new_device_id: field('device after the device change', [DEVICE_CHANGE]),
-  method: field('password reset method, e.g. SMS_OTP', [PASSWORD_RESET]),
-  'beneficiary.account_id': field('account added as a beneficiary', [
-    BENEFICIARY_ADD,
-  ]),
-  'beneficiary.bank': field('bank of the added beneficiary', [BENEFICIARY_ADD]),
-  'beneficiary.name': field('name of the added beneficiary', [BENEFICIARY_ADD]),
-  ref_seq: field('sequence number the analyst verdict refers to', [
-    ANALYST_VERDICT,
-  ]),
-  verdict: field('analyst’s verdict: FRAUD or LEGIT', [ANALYST_VERDICT]),
-};
+export type FeatureAgg = 'count' | 'distinct' | 'sum' | 'max' | 'latest' | 'mins_since';
 
-export const BUILT_IN_FACTS = {
-  'account.balance':
-    'available Taka in the paying account just before this money-out event',
-  'txn.hour':
-    'hour (0–23) on the Dhaka clock when this money-out event happened',
-  'txn.geo_is_home':
-    'whether the event geo exactly equals the customer’s home geo, on transfers and MFS cash-outs',
-  'txn.amount_pct_of_monthly_avg':
-    'whole percentage: floor(100 × amount / max(1, customer’s average monthly outgoing amount)), on money-out',
-  'counterparty.is_new':
-    'whether this transfer’s customer has never paid this payee (first_seen is null)',
-  'counterparty.first_seen_days':
-    'Dhaka calendar days since this customer first paid this payee, on transfers',
-  'counterparty.confirmed_fraud':
-    'whether analysts confirmed this transfer’s payee as a fraudster',
-  'counterparty.mins_since_beneficiary_add':
-    'whole minutes since this customer last added this payee as a beneficiary, on transfers',
-} as const;
+export type FeatureFilter =
+  | 'success_false'
+  | 'success_true'
+  | 'amount_ge_10000'
+  | 'amount_le_100'
+  | 'first_seen_null';
 
-export type BuiltInFact = keyof typeof BUILT_IN_FACTS;
-type FeatureBase = {
-  readonly eventTypes: readonly string[];
-  readonly groupKey: string;
+export type GroupKey =
+  | 'account_id'
+  | 'customer.id'
+  | 'device_id'
+  | 'card_id'
+  | 'counterparty.account_id';
+
+export interface FeatureSpec {
+  readonly name: string;
+  readonly agg: FeatureAgg;
+  readonly eventTypes: ReadonlySet<EventType>;
+  readonly groupKey: GroupKey;
+  /** Window in minutes, inclusive [t - W*60, t], or null for whole night ("All"). */
   readonly windowMinutes: number | null;
   readonly includeCurrent: boolean;
-  readonly filter?:
-    | 'failed login'
-    | 'successful login'
-    | 'amount ≥ 10000'
-    | 'amount ≤ 100'
-    | 'first_seen missing or null';
-};
+  /** Value when nothing matches (current event DOES have the group key): 0 or null. */
+  readonly noneValue: 0 | null;
+  readonly filter?: FeatureFilter;
+  /** Dotted path for `distinct` or `latest`. */
+  readonly valuePath?: string;
+  /** Concise human-readable description used to generate the LLM compiler prompt. */
+  readonly description: string;
+}
 
-export type FeatureSpec = FeatureBase &
-  (
-    | { readonly aggregate: 'count' | 'sum amount'; readonly empty: 0 }
-    | {
-        readonly aggregate: 'distinct';
-        readonly valuePath: string;
-        readonly empty: 0;
-      }
-    | {
-        readonly aggregate: 'max amount' | 'minutes since';
-        readonly empty: null;
-      }
-    | {
-        readonly aggregate: 'latest';
-        readonly valuePath: string;
-        readonly empty: null;
-      }
-  );
+const OUT4_ARR: readonly EventType[] = [...OUT4] as EventType[];
 
-const outgoing = [...OUT4];
-const cards = [CARD_TXN];
-const cashouts = [MFS_CASHOUT];
-const transfers = [TRANSFER];
-const logins = [LOGIN];
-const count = { aggregate: 'count', empty: 0 } as const;
-const sum = { aggregate: 'sum amount', empty: 0 } as const;
-const max = { aggregate: 'max amount', empty: null } as const;
-const minutes = { aggregate: 'minutes since', empty: null } as const;
-
-function scope(
-  eventTypes: readonly string[],
-  groupKey: string,
+function feat(
+  name: string,
+  agg: FeatureAgg,
+  eventTypes: readonly EventType[],
+  groupKey: GroupKey,
   windowMinutes: number | null,
-  options?: Pick<FeatureBase, 'filter'> & { includeCurrent?: boolean },
-): FeatureBase {
+  includeCurrent: boolean,
+  noneValue: 0 | null,
+  description: string,
+  extra: { filter?: FeatureFilter; valuePath?: string } = {},
+): FeatureSpec {
   return {
-    eventTypes,
+    name,
+    agg,
+    eventTypes: new Set(eventTypes),
     groupKey,
     windowMinutes,
-    includeCurrent: false,
-    ...options,
+    includeCurrent,
+    noneValue,
+    description,
+    ...extra,
   };
 }
 
-function distinct(valuePath: string) {
-  return { aggregate: 'distinct', empty: 0, valuePath } as const;
-}
-
-function latest(valuePath: string) {
-  return { aggregate: 'latest', empty: null, valuePath } as const;
-}
-
-const failed = { filter: 'failed login' } as const;
-const inclusive = { includeCurrent: true } as const;
-
-export const FEATURES: ReadonlyMap<string, FeatureSpec> = new Map<
-  string,
-  FeatureSpec
->([
-  [
+const FEATURE_LIST: FeatureSpec[] = [
+  // 1
+  feat(
     'f.agents_90m',
-    {
-      ...scope(cashouts, 'account_id', 90, inclusive),
-      ...distinct('agent_id'),
-    },
-  ],
-  ['f.bills_20m', { ...scope([BILL_PAY], 'account_id', 20), ...count }],
-  ['f.card_30m', { ...scope(cards, 'card_id', 30), ...count }],
-  ['f.card_cnt_5m', { ...scope(cards, 'card_id', 5), ...count }],
-  ['f.card_count_10m', { ...scope(cards, 'card_id', 10), ...count }],
-  ['f.card_max_120m', { ...scope(cards, 'card_id', 120, inclusive), ...max }],
-  ['f.card_max_30m', { ...scope(cards, 'card_id', 30), ...max }],
-  ['f.card_txn_15m', { ...scope(cards, 'card_id', 15), ...count }],
-  ['f.cash_count_60m', { ...scope(cashouts, 'customer.id', 60), ...count }],
-  ['f.cash_max_45m', { ...scope(cashouts, 'account_id', 45), ...max }],
-  ['f.cashouts_10m', { ...scope(cashouts, 'account_id', 10), ...count }],
-  [
+    'distinct',
+    [MFS_CASHOUT],
+    'account_id',
+    90,
+    true,
+    0,
+    'Distinct agent_id in MFS_CASHOUT for same account_id in 90m INCLUDING current (0 if none)',
+    { valuePath: 'agent_id' },
+  ),
+  // 2
+  feat(
+    'f.bills_20m',
+    'count',
+    [BILL_PAY],
+    'account_id',
+    20,
+    false,
+    0,
+    'Count of BILL_PAY for same account_id in 20m before current (0 if none)',
+  ),
+  // 3-5, 8
+  feat(
+    'f.card_30m',
+    'count',
+    [CARD_TXN],
+    'card_id',
+    30,
+    false,
+    0,
+    'Count of CARD_TXN for same card_id in 30m before current (0 if none)',
+  ),
+  feat(
+    'f.card_cnt_5m',
+    'count',
+    [CARD_TXN],
+    'card_id',
+    5,
+    false,
+    0,
+    'Count of CARD_TXN for same card_id in 5m before current (0 if none)',
+  ),
+  feat(
+    'f.card_count_10m',
+    'count',
+    [CARD_TXN],
+    'card_id',
+    10,
+    false,
+    0,
+    'Count of CARD_TXN for same card_id in 10m before current (0 if none)',
+  ),
+  feat(
+    'f.card_txn_15m',
+    'count',
+    [CARD_TXN],
+    'card_id',
+    15,
+    false,
+    0,
+    'Count of CARD_TXN for same card_id in 15m before current (0 if none)',
+  ),
+  // 6-7
+  feat(
+    'f.card_max_120m',
+    'max',
+    [CARD_TXN],
+    'card_id',
+    120,
+    true,
+    null,
+    'Max amount of CARD_TXN for same card_id in 120m INCLUDING current (missing if none)',
+  ),
+  feat(
+    'f.card_max_30m',
+    'max',
+    [CARD_TXN],
+    'card_id',
+    30,
+    false,
+    null,
+    'Max amount of CARD_TXN for same card_id in 30m before current (missing if none)',
+  ),
+  // 9-11
+  feat(
+    'f.cash_count_60m',
+    'count',
+    [MFS_CASHOUT],
+    'customer.id',
+    60,
+    false,
+    0,
+    'Count of MFS_CASHOUT for same customer.id in 60m before current (0 if none)',
+  ),
+  feat(
+    'f.cash_max_45m',
+    'max',
+    [MFS_CASHOUT],
+    'account_id',
+    45,
+    false,
+    null,
+    'Max amount of MFS_CASHOUT for same account_id in 45m before current (missing if none)',
+  ),
+  feat(
+    'f.cashouts_10m',
+    'count',
+    [MFS_CASHOUT],
+    'account_id',
+    10,
+    false,
+    0,
+    'Count of MFS_CASHOUT for same account_id in 10m before current (0 if none)',
+  ),
+  // 12
+  feat(
     'f.cp_senders_30m',
-    {
-      ...scope(transfers, 'counterparty.account_id', 30, inclusive),
-      ...distinct('account_id'),
-    },
-  ],
-  [
+    'distinct',
+    [TRANSFER],
+    'counterparty.account_id',
+    30,
+    true,
+    0,
+    'Distinct sending account_id in TRANSFER to same counterparty.account_id in 30m INCLUDING current (0 if none)',
+    { valuePath: 'account_id' },
+  ),
+  // 13
+  feat(
     'f.cust_amt_60m',
-    { ...scope([TRANSFER, LOGIN], 'customer.id', 60), ...sum },
-  ],
-  [
+    'sum',
+    [TRANSFER, LOGIN],
+    'customer.id',
+    60,
+    false,
+    0,
+    'Sum of amount across TRANSFER and LOGIN (skipping no-amount logins) for same customer.id in 60m before current (0 if none)',
+  ),
+  // 14
+  feat(
     'f.dev_big_60m',
-    {
-      ...scope([TRANSFER, MFS_CASHOUT], 'device_id', 60, {
-        filter: 'amount ≥ 10000',
-      }),
-      ...count,
-    },
-  ],
-  ['f.dev_fail_30m', { ...scope(logins, 'device_id', 30, failed), ...count }],
-  [
+    'count',
+    [TRANSFER, MFS_CASHOUT],
+    'device_id',
+    60,
+    false,
+    0,
+    'Count of TRANSFER/MFS_CASHOUT with amount >= 10000 on same device_id in 60m before current (0 if none)',
+    { filter: 'amount_ge_10000' },
+  ),
+  // 15
+  feat(
+    'f.dev_fail_30m',
+    'count',
+    [LOGIN],
+    'device_id',
+    30,
+    false,
+    0,
+    'Count of failed LOGIN (success==false) on same device_id in 30m before current (0 if none)',
+    { filter: 'success_false' },
+  ),
+  // 16
+  feat(
     'f.dev_people_60m',
-    {
-      ...scope([LOGIN, TRANSFER], 'device_id', 60),
-      ...distinct('customer.id'),
-    },
-  ],
-  [
+    'distinct',
+    [LOGIN, TRANSFER],
+    'device_id',
+    60,
+    false,
+    0,
+    'Distinct customer.id in LOGIN and TRANSFER on same device_id in 60m before current (0 if none)',
+    { valuePath: 'customer.id' },
+  ),
+  // 17
+  feat(
     'f.devices_60m',
-    { ...scope(logins, 'customer.id', 60), ...distinct('device_id') },
-  ],
-  ['f.failed_25m', { ...scope(logins, 'customer.id', 25, failed), ...count }],
-  ...[20, 30, 45, 60].map((window): [string, FeatureSpec] => [
-    'f.failed_logins_' + window + 'm',
-    { ...scope(logins, 'customer.id', window, failed), ...count },
-  ]),
-  [
+    'distinct',
+    [LOGIN],
+    'customer.id',
+    60,
+    false,
+    0,
+    'Distinct device_id in LOGIN for same customer.id in 60m before current (0 if none)',
+    { valuePath: 'device_id' },
+  ),
+  // 18
+  feat(
+    'f.failed_25m',
+    'count',
+    [LOGIN],
+    'customer.id',
+    25,
+    false,
+    0,
+    'Count of failed LOGIN (success==false) for same customer.id in 25m before current (0 if none)',
+    { filter: 'success_false' },
+  ),
+  // 23-25, 32
+  feat(
     'f.last_memo',
-    { ...scope(transfers, 'account_id', null), ...latest('memo') },
-  ],
-  [
+    'latest',
+    [TRANSFER],
+    'account_id',
+    null,
+    false,
+    null,
+    'memo of latest earlier TRANSFER for same account_id (missing if none or latest lacks memo)',
+    { valuePath: 'memo' },
+  ),
+  feat(
     'f.last_out_memo',
-    {
-      ...scope([TRANSFER, MFS_CASHOUT], 'account_id', null),
-      ...latest('memo'),
-    },
-  ],
-  [
+    'latest',
+    [TRANSFER, MFS_CASHOUT],
+    'account_id',
+    null,
+    false,
+    null,
+    'memo of latest earlier TRANSFER or MFS_CASHOUT for same account_id (missing if none or latest lacks memo)',
+    { valuePath: 'memo' },
+  ),
+  feat(
     'f.last_reset_method',
-    { ...scope([PASSWORD_RESET], 'customer.id', null), ...latest('method') },
-  ],
-  [
-    'f.mins_since_device_change',
-    { ...scope([DEVICE_CHANGE], 'customer.id', null), ...minutes },
-  ],
-  [
-    'f.mins_since_fail',
-    { ...scope(logins, 'customer.id', null, failed), ...minutes },
-  ],
-  [
-    'f.mins_since_login',
-    {
-      ...scope(logins, 'customer.id', null, { filter: 'successful login' }),
-      ...minutes,
-    },
-  ],
-  ['f.mins_since_out', { ...scope(outgoing, 'account_id', null), ...minutes }],
-  [
-    'f.mins_since_reset',
-    { ...scope([PASSWORD_RESET], 'customer.id', null), ...minutes },
-  ],
-  [
-    'f.mins_since_sim_swap',
-    { ...scope([SIM_SWAP], 'customer.id', null), ...minutes },
-  ],
-  [
+    'latest',
+    [PASSWORD_RESET],
+    'customer.id',
+    null,
+    false,
+    null,
+    'method of latest earlier PASSWORD_RESET for same customer.id (missing if none)',
+    { valuePath: 'method' },
+  ),
+  feat(
     'f.new_device',
-    {
-      ...scope([DEVICE_CHANGE], 'customer.id', null),
-      ...latest('new_device_id'),
-    },
-  ],
-  ['f.out_cnt_60m', { ...scope(outgoing, 'account_id', 60), ...count }],
-  ...[10, 15, 20, 25, 30].map((window): [string, FeatureSpec] => [
-    'f.out_count_' + window + 'm',
-    { ...scope(outgoing, 'account_id', window), ...count },
-  ]),
-  [
+    'latest',
+    [DEVICE_CHANGE],
+    'customer.id',
+    null,
+    false,
+    null,
+    'new_device_id of latest earlier DEVICE_CHANGE for same customer.id (missing if none)',
+    { valuePath: 'new_device_id' },
+  ),
+  // 26-31
+  feat(
+    'f.mins_since_device_change',
+    'mins_since',
+    [DEVICE_CHANGE],
+    'customer.id',
+    null,
+    false,
+    null,
+    'Floor minutes since latest earlier DEVICE_CHANGE for same customer.id (missing if never)',
+  ),
+  feat(
+    'f.mins_since_fail',
+    'mins_since',
+    [LOGIN],
+    'customer.id',
+    null,
+    false,
+    null,
+    'Floor minutes since latest earlier failed LOGIN (success==false) for same customer.id (missing if never)',
+    { filter: 'success_false' },
+  ),
+  feat(
+    'f.mins_since_login',
+    'mins_since',
+    [LOGIN],
+    'customer.id',
+    null,
+    false,
+    null,
+    'Floor minutes since latest earlier successful LOGIN (success==true) for same customer.id (missing if never)',
+    { filter: 'success_true' },
+  ),
+  feat(
+    'f.mins_since_out',
+    'mins_since',
+    OUT4_ARR,
+    'account_id',
+    null,
+    false,
+    null,
+    'Floor minutes since latest earlier outgoing payment (OUT4) for same account_id (missing if never)',
+  ),
+  feat(
+    'f.mins_since_reset',
+    'mins_since',
+    [PASSWORD_RESET],
+    'customer.id',
+    null,
+    false,
+    null,
+    'Floor minutes since latest earlier PASSWORD_RESET for same customer.id (missing if never)',
+  ),
+  feat(
+    'f.mins_since_sim_swap',
+    'mins_since',
+    [SIM_SWAP],
+    'customer.id',
+    null,
+    false,
+    null,
+    'Floor minutes since latest earlier SIM_SWAP for same customer.id (missing if never)',
+  ),
+  // 33
+  feat(
+    'f.out_cnt_60m',
+    'count',
+    OUT4_ARR,
+    'account_id',
+    60,
+    false,
+    0,
+    'Count of outgoing payments (OUT4: TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) for same account_id in 60m before current (0 if none)',
+  ),
+  // 39
+  feat(
     'f.out_new_sum_90m',
-    {
-      ...scope(transfers, 'account_id', 90, {
-        filter: 'first_seen missing or null',
-      }),
-      ...sum,
-    },
-  ],
-  [
+    'sum',
+    [TRANSFER],
+    'account_id',
+    90,
+    false,
+    0,
+    'Sum of amount of TRANSFER to new payees (first_seen null/missing) for same account_id in 90m before current (0 if none)',
+    { filter: 'first_seen_null' },
+  ),
+  // 40
+  feat(
     'f.out_sum_30m_inc',
-    { ...scope(outgoing, 'account_id', 30, inclusive), ...sum },
-  ],
-  ...[15, 30, 60, 90].map((window): [string, FeatureSpec] => [
-    'f.out_sum_' + window + 'm',
-    { ...scope(outgoing, 'account_id', window), ...sum },
-  ]),
-  [
+    'sum',
+    OUT4_ARR,
+    'account_id',
+    30,
+    true,
+    0,
+    'Sum of amount of outgoing payments (OUT4) for same account_id in 30m INCLUDING current (0 if none)',
+  ),
+  // 45-47
+  feat(
     'f.payers_60m',
-    {
-      ...scope(transfers, 'counterparty.account_id', 60),
-      ...distinct('account_id'),
-    },
-  ],
-  [
+    'distinct',
+    [TRANSFER],
+    'counterparty.account_id',
+    60,
+    false,
+    0,
+    'Distinct sending account_id in TRANSFER to same counterparty.account_id in 60m EXCLUDING current (0 if none)',
+    { valuePath: 'account_id' },
+  ),
+  feat(
     'f.senders_15m',
-    {
-      ...scope(transfers, 'counterparty.account_id', 15, inclusive),
-      ...distinct('account_id'),
-    },
-  ],
-  [
+    'distinct',
+    [TRANSFER],
+    'counterparty.account_id',
+    15,
+    true,
+    0,
+    'Distinct sending account_id in TRANSFER to same counterparty.account_id in 15m INCLUDING current (0 if none)',
+    { valuePath: 'account_id' },
+  ),
+  feat(
     'f.senders_to_cp_60m',
-    {
-      ...scope(transfers, 'counterparty.account_id', 60, inclusive),
-      ...distinct('account_id'),
-    },
-  ],
-  [
+    'distinct',
+    [TRANSFER],
+    'counterparty.account_id',
+    60,
+    true,
+    0,
+    'Distinct sending account_id in TRANSFER to same counterparty.account_id in 60m INCLUDING current (0 if none)',
+    { valuePath: 'account_id' },
+  ),
+  // 48
+  feat(
     'f.small_card_10m',
-    { ...scope(cards, 'card_id', 10, { filter: 'amount ≤ 100' }), ...count },
-  ],
-  ['f.tr_max_60m', { ...scope(transfers, 'account_id', 60), ...max }],
+    'count',
+    [CARD_TXN],
+    'card_id',
+    10,
+    false,
+    0,
+    'Count of CARD_TXN with amount <= 100 for same card_id in 10m before current (0 if none)',
+    { filter: 'amount_le_100' },
+  ),
+  // 49
+  feat(
+    'f.tr_max_60m',
+    'max',
+    [TRANSFER],
+    'account_id',
+    60,
+    false,
+    null,
+    'Max amount of TRANSFER for same account_id in 60m before current (missing if none)',
+  ),
+];
+
+// 19-22 — failed logins of customer, templated windows (only these N exist)
+for (const n of [20, 30, 45, 60] as const) {
+  FEATURE_LIST.push(
+    feat(
+      `f.failed_logins_${n}m`,
+      'count',
+      [LOGIN],
+      'customer.id',
+      n,
+      false,
+      0,
+      `Count of failed LOGIN (success==false) for same customer.id in ${n}m before current (0 if none)`,
+      { filter: 'success_false' },
+    ),
+  );
+}
+
+// 34-38 — outgoing payment counts, templated windows (only these N exist)
+for (const n of [10, 15, 20, 25, 30] as const) {
+  FEATURE_LIST.push(
+    feat(
+      `f.out_count_${n}m`,
+      'count',
+      OUT4_ARR,
+      'account_id',
+      n,
+      false,
+      0,
+      `Count of outgoing payments (OUT4: TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY) for same account_id in ${n}m before current (0 if none)`,
+    ),
+  );
+}
+
+// 41-44 — outgoing payment sums, templated windows (only these N exist)
+for (const n of [15, 30, 60, 90] as const) {
+  FEATURE_LIST.push(
+    feat(
+      `f.out_sum_${n}m`,
+      'sum',
+      OUT4_ARR,
+      'account_id',
+      n,
+      false,
+      0,
+      `Sum of amount of outgoing payments (OUT4) for same account_id in ${n}m before current (0 if none)`,
+    ),
+  );
+}
+
+export const ALL_FEATURE_SPECS: readonly FeatureSpec[] = [...FEATURE_LIST].sort((a, b) =>
+  a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+);
+
+export const FEATURE_REGISTRY: ReadonlyMap<string, FeatureSpec> = new Map(
+  ALL_FEATURE_SPECS.map((spec) => [spec.name, spec]),
+);
+
+if (FEATURE_REGISTRY.size !== 49) {
+  throw new Error(`expected 49 features, got ${FEATURE_REGISTRY.size}`);
+}
+
+export const INCLUDE_CURRENT_FEATURES: ReadonlySet<string> = new Set(
+  ALL_FEATURE_SPECS.filter((s) => s.includeCurrent).map((s) => s.name),
+);
+
+const EXPECTED_INC = [
+  'f.agents_90m',
+  'f.card_max_120m',
+  'f.cp_senders_30m',
+  'f.out_sum_30m_inc',
+  'f.senders_15m',
+  'f.senders_to_cp_60m',
+];
+if (
+  INCLUDE_CURRENT_FEATURES.size !== EXPECTED_INC.length ||
+  !EXPECTED_INC.every((k) => INCLUDE_CURRENT_FEATURES.has(k))
+) {
+  throw new Error('include-current feature set mismatch');
+}
+
+// ---------------------------------------------------------------------------------------
+// 4. Whitelists and dotted-path accessor
+// ---------------------------------------------------------------------------------------
+
+export const REPORTABLE_KEYWORDS: ReadonlySet<string> = new Set([
+  ...BUILTIN_FACT_KEYWORDS,
+  ...FEATURE_REGISTRY.keys(),
 ]);
 
-export function isBuiltInFact(keyword: string): keyword is BuiltInFact {
-  return Object.hasOwn(BUILT_IN_FACTS, keyword);
+export const ALL_KEYWORDS: ReadonlySet<string> = new Set([
+  ...EVENT_FIELD_KEYWORDS,
+  ...REPORTABLE_KEYWORDS,
+]);
+
+export function isKnownKeyword(keyword: string): boolean {
+  return ALL_KEYWORDS.has(keyword);
 }
 
 export function isReportable(keyword: string): boolean {
-  return isBuiltInFact(keyword) || FEATURES.has(keyword);
+  return REPORTABLE_KEYWORDS.has(keyword);
 }
 
-export function readEventField(event: NwEvent, path: string): unknown {
-  if (!Object.hasOwn(EVENT_FIELDS, path)) return undefined;
-  const { eventTypes } = EVENT_FIELDS[path];
-  if (eventTypes && !eventTypes.includes(event.type)) return undefined;
-  if (path === 'type') return event.type;
-
-  let value: unknown = event.raw;
+/**
+ * Read a dotted path out of a raw event object.
+ * Returns null if any segment is missing or null. Preserves "" and false and 0.
+ */
+export function getPath(obj: unknown, path: string): unknown {
+  let current: unknown = obj;
   for (const part of path.split('.')) {
-    if (
-      typeof value !== 'object' ||
-      value === null ||
-      Array.isArray(value) ||
-      !Object.hasOwn(value, part)
-    ) {
-      return undefined;
+    if (typeof current !== 'object' || current === null || Array.isArray(current)) {
+      return null;
     }
-    value = (value as Readonly<Record<string, unknown>>)[part];
+    const record = current as Record<string, unknown>;
+    if (!(part in record)) return null;
+    current = record[part];
+    if (current === null || current === undefined) return null;
   }
-  return value;
+  return current;
 }

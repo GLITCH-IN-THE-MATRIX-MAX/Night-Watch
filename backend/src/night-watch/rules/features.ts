@@ -1,110 +1,161 @@
+/**
+ * Generic data-driven computation engine for all 49 history features.
+ *
+ * See docs/SPEC_REFERENCE.md section 10.
+ */
+
 import { isJsonInteger, narrow, toBigInt } from '../domain/json.js';
-import type { NwEvent } from '../domain/models.js';
+import type { EventType, NwEvent } from '../domain/models.js';
 import { minutesBetween } from '../domain/time.js';
-import { readEventField, type FeatureSpec } from './keywords.js';
+import {
+  getPath,
+  type FeatureFilter,
+  type FeatureSpec,
+} from './keywords.js';
 
-function keyIdentity(value: unknown): unknown {
-  return isJsonInteger(value) ? toBigInt(value) : value;
+/**
+ * Distinct counting treats values of different JSON types as different
+ * (e.g. `1` !== `"1"` !== `true`), while `number` int and `bigint` int of equal value match.
+ */
+function distinctTag(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'boolean') return `bool:${value}`;
+  if (isJsonInteger(value)) return `int:${toBigInt(value).toString()}`;
+  if (typeof value === 'number') return `float:${value}`;
+  if (typeof value === 'string') return `str:${value}`;
+  return `obj:${JSON.stringify(value)}`;
 }
 
-function matches(spec: FeatureSpec, event: NwEvent, key: unknown): boolean {
-  if (
-    !spec.eventTypes.includes(event.type) ||
-    keyIdentity(readEventField(event, spec.groupKey)) !== key
-  ) {
-    return false;
-  }
+function sameKeyValue(a: unknown, b: unknown): boolean {
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  if (typeof a === 'boolean' || typeof b === 'boolean') return a === b;
+  if (isJsonInteger(a) && isJsonInteger(b)) return toBigInt(a) === toBigInt(b);
+  return typeof a === typeof b && a === b;
+}
 
-  switch (spec.filter) {
-    case 'failed login':
-      return readEventField(event, 'success') === false;
-    case 'successful login':
-      return readEventField(event, 'success') === true;
-    case 'first_seen missing or null':
-      return readEventField(event, 'counterparty.first_seen') == null;
-    case 'amount ≥ 10000':
-    case 'amount ≤ 100': {
-      const amount = readEventField(event, 'amount');
-      if (!isJsonInteger(amount)) return false;
-      return spec.filter === 'amount ≥ 10000'
-        ? toBigInt(amount) >= 10000n
-        : toBigInt(amount) <= 100n;
+function passesFilter(raw: Readonly<Record<string, unknown>>, filter?: FeatureFilter): boolean {
+  if (!filter) return true;
+  switch (filter) {
+    case 'success_false':
+      return raw.success === false;
+    case 'success_true':
+      return raw.success === true;
+    case 'amount_ge_10000': {
+      const amount = raw.amount;
+      return isJsonInteger(amount) && toBigInt(amount) >= 10_000n;
     }
-    case undefined:
-      return true;
+    case 'amount_le_100': {
+      const amount = raw.amount;
+      return isJsonInteger(amount) && toBigInt(amount) <= 100n;
+    }
+    case 'first_seen_null':
+      return getPath(raw, 'counterparty.first_seen') === null;
   }
 }
 
-/** Newest first so latest-value features can stop at the first match. */
-function* matchingEvents(
+function matchesEvent(
   spec: FeatureSpec,
-  event: NwEvent,
-  history: readonly NwEvent[],
-  key: unknown,
-): Iterable<NwEvent> {
-  if (spec.includeCurrent && matches(spec, event, key)) yield event;
-
-  const cutoff =
-    spec.windowMinutes === null
-      ? -Infinity
-      : event.ts - spec.windowMinutes * 60;
-  for (let index = history.length - 1; index >= 0; index--) {
-    const previous = history[index];
-    if (previous.ts < cutoff) break; // Session history is in seq order, with increasing ts.
-    if (previous.ts <= event.ts && matches(spec, previous, key)) yield previous;
-  }
+  raw: Readonly<Record<string, unknown>>,
+  type: EventType,
+  currentKeyVal: unknown,
+): boolean {
+  if (!spec.eventTypes.has(type)) return false;
+  const candidateKey = getPath(raw, spec.groupKey);
+  if (candidateKey === null || !sameKeyValue(candidateKey, currentKeyVal)) return false;
+  return passesFilter(raw, spec.filter);
 }
 
+/**
+ * Compute a single feature for `event` over `history` (already-processed events in seq order).
+ *
+ * Returns `null` whenever the current event lacks the feature's grouping key (NEVER 0).
+ */
 export function computeFeature(
   spec: FeatureSpec,
   event: NwEvent,
   history: readonly NwEvent[],
 ): unknown {
-  const key = keyIdentity(readEventField(event, spec.groupKey));
-  if (key == null) return null;
+  const keyValue = getPath(event.raw, spec.groupKey);
+  if (keyValue === null) {
+    // Missing grouping key on the current event -> feature is missing (null), never 0.
+    return null;
+  }
 
-  const candidates = matchingEvents(spec, event, history, key);
-  switch (spec.aggregate) {
-    case 'count': {
-      let count: number = spec.empty;
-      for (const _ of candidates) count++;
-      return count;
+  const now = event.ts;
+  const lowerBound = spec.windowMinutes !== null ? now - spec.windowMinutes * 60 : null;
+
+  const candidates: NwEvent[] = [];
+  for (const past of history) {
+    if (lowerBound !== null && (past.ts < lowerBound || past.ts > now)) continue;
+    if (matchesEvent(spec, past.raw, past.type, keyValue)) {
+      candidates.push(past);
     }
-    case 'sum amount': {
-      let sum = BigInt(spec.empty);
+  }
+
+  const includeCurrent =
+    spec.includeCurrent && matchesEvent(spec, event.raw, event.type, keyValue);
+
+  switch (spec.agg) {
+    case 'count':
+      return candidates.length + (includeCurrent ? 1 : 0);
+
+    case 'sum': {
+      let total = 0n;
       for (const candidate of candidates) {
-        const amount = readEventField(candidate, 'amount');
-        if (isJsonInteger(amount)) sum += toBigInt(amount);
+        const amount = candidate.raw.amount;
+        if (isJsonInteger(amount)) total += toBigInt(amount);
       }
-      return narrow(sum);
+      if (includeCurrent) {
+        const amount = event.raw.amount;
+        if (isJsonInteger(amount)) total += toBigInt(amount);
+      }
+      return narrow(total);
     }
-    case 'max amount': {
-      let max: bigint | null = spec.empty;
+
+    case 'max': {
+      let best: bigint | null = null;
       for (const candidate of candidates) {
-        const amount = readEventField(candidate, 'amount');
-        if (!isJsonInteger(amount)) continue;
-        const integer = toBigInt(amount);
-        if (max === null || integer > max) max = integer;
+        const amount = candidate.raw.amount;
+        if (isJsonInteger(amount)) {
+          const big = toBigInt(amount);
+          if (best === null || big > best) best = big;
+        }
       }
-      return max === null ? null : narrow(max);
+      if (includeCurrent) {
+        const amount = event.raw.amount;
+        if (isJsonInteger(amount)) {
+          const big = toBigInt(amount);
+          if (best === null || big > best) best = big;
+        }
+      }
+      return best === null ? null : narrow(best);
     }
+
     case 'distinct': {
-      const distinct = new Set<unknown>();
+      const valuePath = spec.valuePath!;
+      const seen = new Set<string>();
       for (const candidate of candidates) {
-        const value = readEventField(candidate, spec.valuePath);
-        if (value != null) distinct.add(keyIdentity(value));
+        const value = getPath(candidate.raw, valuePath);
+        if (value !== null) seen.add(distinctTag(value));
       }
-      return distinct.size;
+      if (includeCurrent) {
+        const value = getPath(event.raw, valuePath);
+        if (value !== null) seen.add(distinctTag(value));
+      }
+      return seen.size;
     }
-    case 'latest':
-      for (const candidate of candidates) {
-        return readEventField(candidate, spec.valuePath) ?? null;
-      }
-      return spec.empty;
-    case 'minutes since':
-      for (const candidate of candidates) {
-        return minutesBetween(candidate.ts, event.ts);
-      }
-      return spec.empty;
+
+    case 'latest': {
+      // Take the single latest matching event; if it lacks the value, return null (never fall back).
+      const latest = includeCurrent ? event : candidates[candidates.length - 1];
+      if (!latest) return null;
+      return getPath(latest.raw, spec.valuePath!);
+    }
+
+    case 'mins_since': {
+      const latest = includeCurrent ? event : candidates[candidates.length - 1];
+      if (!latest) return null;
+      return minutesBetween(latest.ts, now);
+    }
   }
 }

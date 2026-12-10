@@ -1,9 +1,15 @@
+/**
+ * The 8 built-in facts and the memoising FactResolver used during rule evaluation.
+ *
+ * See docs/SPEC_REFERENCE.md section 9.
+ */
+
 import type { FactContext } from '../contracts.js';
 import { isJsonInteger, narrow, toBigInt } from '../domain/json.js';
 import {
   BENEFICIARY_ADD,
   MFS_CASHOUT,
-  OUT4,
+  MONEY_OUT,
   TRANSFER,
   type NwEvent,
 } from '../domain/models.js';
@@ -15,86 +21,98 @@ import {
 } from '../domain/time.js';
 import { computeFeature } from './features.js';
 import {
-  FEATURES,
-  isBuiltInFact,
-  isReportable,
-  readEventField,
-  type BuiltInFact,
+  BUILTIN_FACT_KEYWORDS,
+  EVENT_FIELD_KEYWORDS,
+  FEATURE_REGISTRY,
+  REPORTABLE_KEYWORDS,
+  getPath,
 } from './keywords.js';
 
-function minutesSinceBeneficiaryAdd(
-  event: NwEvent,
-  ctx: FactContext,
-): number | null {
-  const payee = readEventField(event, 'counterparty.account_id');
-  const customer = readEventField(event, 'customer.id');
-  if (typeof payee !== 'string' || typeof customer !== 'string') return null;
-  for (let index = ctx.history.length - 1; index >= 0; index--) {
-    const previous = ctx.history[index];
-    if (
-      previous.type === BENEFICIARY_ADD &&
-      readEventField(previous, 'customer.id') === customer &&
-      readEventField(previous, 'beneficiary.account_id') === payee
-    ) {
-      return minutesBetween(previous.ts, event.ts);
-    }
-  }
-  return null;
-}
+const GEO_MONEY_OUT: ReadonlySet<string> = new Set([TRANSFER, MFS_CASHOUT]);
 
-function computeBuiltIn(
-  keyword: BuiltInFact,
-  event: NwEvent,
-  ctx: FactContext,
-): unknown {
-  switch (keyword) {
+function computeBuiltin(name: string, event: NwEvent, ctx: FactContext): unknown {
+  const raw = event.raw;
+  const isMoneyOut = MONEY_OUT.has(event.type);
+
+  switch (name) {
     case 'account.balance':
-      return OUT4.has(event.type) && ctx.balanceBefore !== null
-        ? narrow(ctx.balanceBefore)
-        : null;
+      if (!isMoneyOut || ctx.balanceBefore === null) return null;
+      return narrow(ctx.balanceBefore);
+
     case 'txn.hour':
-      return OUT4.has(event.type) ? dhakaHour(event.ts) : null;
+      if (!isMoneyOut) return null;
+      return dhakaHour(event.ts);
+
     case 'txn.geo_is_home': {
-      if (event.type !== TRANSFER && event.type !== MFS_CASHOUT) return null;
-      const geo = readEventField(event, 'geo');
-      const home = readEventField(event, 'customer.home_geo');
-      return typeof geo === 'string' && typeof home === 'string'
-        ? geo === home
-        : null;
+      if (!GEO_MONEY_OUT.has(event.type)) return null;
+      const geo = raw.geo;
+      const home = getPath(raw, 'customer.home_geo');
+      if (typeof geo !== 'string' || typeof home !== 'string') return null;
+      return geo === home;
     }
+
     case 'txn.amount_pct_of_monthly_avg': {
-      if (!OUT4.has(event.type)) return null;
-      const amount = readEventField(event, 'amount');
-      const avg = readEventField(event, 'customer.avg_monthly_out');
+      if (!isMoneyOut) return null;
+      const amount = raw.amount;
+      const avg = getPath(raw, 'customer.avg_monthly_out');
       if (!isJsonInteger(amount) || !isJsonInteger(avg)) return null;
-      return narrow(
-        (toBigInt(amount) * 100n) / (toBigInt(avg) > 0n ? toBigInt(avg) : 1n),
-      );
+      const avgBig = toBigInt(avg);
+      const denom = avgBig > 1n ? avgBig : 1n;
+      return narrow((toBigInt(amount) * 100n) / denom);
     }
+
     case 'counterparty.is_new': {
       if (event.type !== TRANSFER) return null;
-      const firstSeen = readEventField(event, 'counterparty.first_seen');
-      return firstSeen === undefined ? null : firstSeen === null;
+      const cp = raw.counterparty;
+      if (typeof cp !== 'object' || cp === null || Array.isArray(cp)) return null;
+      const firstSeen = (cp as Record<string, unknown>).first_seen;
+      return firstSeen === null || firstSeen === undefined;
     }
+
     case 'counterparty.first_seen_days': {
       if (event.type !== TRANSFER) return null;
-      const firstSeen = readEventField(event, 'counterparty.first_seen');
-      return typeof firstSeen === 'string'
-        ? dhakaDayNumber(event.ts) - parseDateToDayNumber(firstSeen)
-        : null;
+      const firstSeen = getPath(raw, 'counterparty.first_seen');
+      if (typeof firstSeen !== 'string') return null;
+      try {
+        return dhakaDayNumber(event.ts) - parseDateToDayNumber(firstSeen);
+      } catch {
+        return null;
+      }
     }
+
     case 'counterparty.confirmed_fraud': {
       if (event.type !== TRANSFER) return null;
-      const payee = readEventField(event, 'counterparty.account_id');
-      return typeof payee === 'string' ? ctx.fraudPayees.has(payee) : null;
+      const payee = getPath(raw, 'counterparty.account_id');
+      if (typeof payee !== 'string') return null;
+      return ctx.fraudPayees.has(payee);
     }
-    case 'counterparty.mins_since_beneficiary_add':
-      return event.type === TRANSFER
-        ? minutesSinceBeneficiaryAdd(event, ctx)
-        : null;
+
+    case 'counterparty.mins_since_beneficiary_add': {
+      if (event.type !== TRANSFER) return null;
+      const payee = getPath(raw, 'counterparty.account_id');
+      const customerId = getPath(raw, 'customer.id');
+      if (typeof payee !== 'string' || typeof customerId !== 'string') return null;
+
+      let latest: NwEvent | null = null;
+      for (const past of ctx.history) {
+        if (past.type !== BENEFICIARY_ADD) continue;
+        if (getPath(past.raw, 'customer.id') !== customerId) continue;
+        if (getPath(past.raw, 'beneficiary.account_id') !== payee) continue;
+        latest = past;
+      }
+      if (!latest) return null;
+      return minutesBetween(latest.ts, event.ts);
+    }
+
+    default:
+      return null;
   }
 }
 
+/**
+ * Memoising fact resolver for one event evaluation.
+ * Computes each requested keyword at most once and never mutates `ctx`.
+ */
 export class FactResolver {
   private readonly cache = new Map<string, unknown>();
 
@@ -110,22 +128,37 @@ export class FactResolver {
     return value;
   }
 
-  factsObject(keywords: readonly string[]): Record<string, unknown> {
-    return Object.fromEntries(
-      keywords
-        .filter(isReportable)
-        .map((keyword) => [keyword, this.lookup(keyword)]),
-    );
+  private compute(keyword: string): unknown {
+    if (typeof keyword !== 'string') return null;
+
+    if (keyword.startsWith('event.')) {
+      // Only published event.* paths resolve; event.ts / event.seq / event.received_at -> null.
+      if (!EVENT_FIELD_KEYWORDS.has(keyword)) return null;
+      return getPath(this.event.raw, keyword.slice('event.'.length));
+    }
+
+    const featureSpec = FEATURE_REGISTRY.get(keyword);
+    if (featureSpec) {
+      return computeFeature(featureSpec, this.event, this.ctx.history);
+    }
+
+    if (BUILTIN_FACT_KEYWORDS.has(keyword)) {
+      return computeBuiltin(keyword, this.event, this.ctx);
+    }
+
+    // Decoy / undefined keyword: reads as missing (null) and is never echoed in `facts`.
+    return null;
   }
 
-  private compute(keyword: string): unknown {
-    if (keyword.startsWith('event.'))
-      return readEventField(this.event, keyword.slice(6)) ?? null;
-    if (isBuiltInFact(keyword))
-      return computeBuiltIn(keyword, this.event, this.ctx);
-    const feature = FEATURES.get(keyword);
-    return feature
-      ? computeFeature(feature, this.event, this.ctx.history)
-      : null;
+  /** Build the response `facts` object for all reportable keywords read by enabled rules. */
+  factsObject(keywords: readonly string[]): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const kw of keywords) {
+      if (REPORTABLE_KEYWORDS.has(kw)) {
+        const val = this.lookup(kw);
+        out[kw] = val === undefined ? null : val;
+      }
+    }
+    return out;
   }
 }

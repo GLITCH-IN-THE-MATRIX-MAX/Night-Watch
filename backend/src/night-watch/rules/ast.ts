@@ -1,144 +1,155 @@
-import { isJsonInteger, JsonFloat, toBigInt } from '../domain/json.js';
+/**
+ * Strict AST evaluation for compiled conditions (docs/SPEC_REFERENCE.md section 8.2).
+ *
+ * Golden rule: for EVERY operator except `is_missing`, a leaf is FALSE when the fact is
+ * missing/null or of a type the operator/value does not accept — including `neq` and `not_in`.
+ * A surrounding `not` then flips that false to true (intended).
+ */
+
+import { isJsonInteger, toBigInt } from '../domain/json.js';
 import {
   isAll,
   isAny,
   isLeaf,
+  isNot,
+  NUMERIC_OPS,
   type Condition,
-  type Operator,
 } from '../domain/models.js';
 
-function numberText(value: unknown): string | undefined {
-  if (value instanceof JsonFloat) return value.text;
-  if (typeof value === 'bigint') return value.toString();
-  if (typeof value === 'number' && Number.isFinite(value))
-    return value.toString();
+function jsonTypeTag(value: unknown): 'bool' | 'int' | 'str' | 'other' {
+  if (typeof value === 'boolean') return 'bool';
+  if (isJsonInteger(value)) return 'int';
+  if (typeof value === 'string') return 'str';
+  return 'other';
 }
 
-/** Compare JSON decimals without rounding a large integer through a JS number. */
-function decimalIdentity(text: string): string {
-  const [mantissa, exponent = '0'] = text.toLowerCase().split('e');
-  const negative = mantissa.startsWith('-');
-  const [whole, fraction = ''] = (
-    negative ? mantissa.slice(1) : mantissa
-  ).split('.');
-  const digits = (whole + fraction).replace(/^0+/, '');
-  if (!digits) return '0';
-  const coefficient = digits.replace(/0+$/, '');
-  const power =
-    BigInt(exponent) +
-    BigInt(digits.length - coefficient.length - fraction.length);
-  return (negative ? '-' : '') + coefficient + 'e' + power;
+/** True iff both values share the same JSON primitive type (`bool` is never `int`). */
+export function sameJsonType(a: unknown, b: unknown): boolean {
+  const ta = jsonTypeTag(a);
+  if (ta === 'other') return false;
+  return ta === jsonTypeTag(b);
 }
 
-function jsonKind(value: unknown): string {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'array';
-  if (typeof value === 'bigint' || value instanceof JsonFloat) return 'number';
-  return typeof value;
-}
-
-function equalJson(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-
-  if (isJsonInteger(left) && isJsonInteger(right)) {
-    return toBigInt(left) === toBigInt(right);
-  }
-  const leftNumber = numberText(left);
-  const rightNumber = numberText(right);
-  if (leftNumber !== undefined && rightNumber !== undefined) {
-    return decimalIdentity(leftNumber) === decimalIdentity(rightNumber);
-  }
-  if (Array.isArray(left) && Array.isArray(right)) {
-    return (
-      left.length === right.length &&
-      left.every((item, index) => equalJson(item, right[index]))
-    );
-  }
-  if (jsonKind(left) === 'object' && jsonKind(right) === 'object') {
-    const a = left as Record<string, unknown>;
-    const b = right as Record<string, unknown>;
-    const keys = Object.keys(a);
-    return (
-      keys.length === Object.keys(b).length &&
-      keys.every((key) => Object.hasOwn(b, key) && equalJson(a[key], b[key]))
-    );
-  }
+/** Strict equality assuming `sameJsonType(a, b)` is true. Exact for bigints. */
+function equalSameType(a: unknown, b: unknown): boolean {
+  if (typeof a === 'boolean') return a === b;
+  if (typeof a === 'string') return a === b;
+  if (isJsonInteger(a) && isJsonInteger(b)) return toBigInt(a) === toBigInt(b);
   return false;
 }
 
-const fold = (text: string) => text.normalize('NFC').toLowerCase();
-
-export function evaluateLeaf(
-  fact: unknown,
-  op: Operator,
-  value: unknown,
-): boolean {
-  if (op === 'is_missing') return fact == null;
-  if (fact == null) return false;
-
-  switch (op) {
-    case 'eq':
-    case 'neq':
-      if (jsonKind(fact) !== jsonKind(value)) return false;
-      return op === 'eq' ? equalJson(fact, value) : !equalJson(fact, value);
-    case 'in':
-    case 'not_in': {
-      if (!Array.isArray(value)) return false;
-      const found = value.some((item: unknown) => equalJson(fact, item));
-      return op === 'in' ? found : !found;
-    }
-    case 'contains_any': {
-      if (
-        typeof fact !== 'string' ||
-        !Array.isArray(value) ||
-        !value.every((item: unknown) => typeof item === 'string')
-      ) {
-        return false;
-      }
-      const text = fold(fact);
-      return value.some((item: string) => text.includes(fold(item)));
-    }
-    case 'gt':
-    case 'gte':
-    case 'lt':
-    case 'lte':
-      if (!isJsonInteger(fact) || !isJsonInteger(value)) return false;
-      switch (op) {
-        case 'gt':
-          return toBigInt(fact) > toBigInt(value);
-        case 'gte':
-          return toBigInt(fact) >= toBigInt(value);
-        case 'lt':
-          return toBigInt(fact) < toBigInt(value);
-        case 'lte':
-          return toBigInt(fact) <= toBigInt(value);
-      }
-  }
+/** Unicode NFC normalisation followed by lower-case (critical for Bangla text). */
+export function nfcLower(text: string): string {
+  return text.normalize('NFC').toLowerCase();
 }
 
-export function evaluateCondition(
+export function evalLeaf(factVal: unknown, op: string, value: unknown): boolean {
+  if (op === 'is_missing') {
+    return factVal === null || factVal === undefined;
+  }
+
+  if (factVal === null || factVal === undefined) {
+    return false;
+  }
+
+  if (op === 'eq') {
+    return sameJsonType(factVal, value) && equalSameType(factVal, value);
+  }
+
+  if (op === 'neq') {
+    return sameJsonType(factVal, value) && !equalSameType(factVal, value);
+  }
+
+  if (NUMERIC_OPS.has(op)) {
+    if (!isJsonInteger(factVal) || !isJsonInteger(value)) return false;
+    const a = toBigInt(factVal);
+    const b = toBigInt(value);
+    switch (op) {
+      case 'gt':
+        return a > b;
+      case 'gte':
+        return a >= b;
+      case 'lt':
+        return a < b;
+      case 'lte':
+        return a <= b;
+      default:
+        return false;
+    }
+  }
+
+  if (op === 'in' || op === 'not_in') {
+    if (!Array.isArray(value)) return false;
+    const hit = value.some(
+      (element) => sameJsonType(factVal, element) && equalSameType(factVal, element),
+    );
+    return op === 'in' ? hit : !hit;
+  }
+
+  if (op === 'contains_any') {
+    if (typeof factVal !== 'string' || !Array.isArray(value)) return false;
+    const haystack = nfcLower(factVal);
+    return value.some(
+      (element) => typeof element === 'string' && haystack.includes(nfcLower(element)),
+    );
+  }
+
+  return false;
+}
+
+export function evalCondition(
   condition: Condition,
   lookup: (keyword: string) => unknown,
 ): boolean {
-  if (isLeaf(condition))
-    return evaluateLeaf(lookup(condition.fact), condition.op, condition.value);
-  if (isAll(condition))
-    return condition.all.every((child) => evaluateCondition(child, lookup));
-  if (isAny(condition))
-    return condition.any.some((child) => evaluateCondition(child, lookup));
-  return !evaluateCondition(condition.not, lookup);
+  if (typeof condition !== 'object' || condition === null) return false;
+
+  if (isLeaf(condition)) {
+    return evalLeaf(lookup(condition.fact), condition.op, condition.value);
+  }
+
+  if (isAll(condition)) {
+    if (!Array.isArray(condition.all)) return false;
+    // Empty `all` -> true
+    return condition.all.every((child) => evalCondition(child, lookup));
+  }
+
+  if (isAny(condition)) {
+    if (!Array.isArray(condition.any)) return false;
+    // Empty `any` -> false
+    return condition.any.some((child) => evalCondition(child, lookup));
+  }
+
+  if (isNot(condition)) {
+    return !evalCondition(condition.not, lookup);
+  }
+
+  return false;
 }
 
-export function collectConditionFacts(
-  condition: Condition,
-  into: Set<string>,
-): void {
+/** Collect every fact keyword read by a condition tree in depth-first, first-appearance order. */
+export function collectFacts(condition: Condition, out: string[] = []): string[] {
+  if (typeof condition !== 'object' || condition === null) return out;
+
   if (isLeaf(condition)) {
-    into.add(condition.fact);
-  } else if (isAll(condition) || isAny(condition)) {
-    const children = isAll(condition) ? condition.all : condition.any;
-    for (const child of children) collectConditionFacts(child, into);
-  } else {
-    collectConditionFacts(condition.not, into);
+    if (typeof condition.fact === 'string' && !out.includes(condition.fact)) {
+      out.push(condition.fact);
+    }
+    return out;
   }
+
+  if (isAll(condition) && Array.isArray(condition.all)) {
+    for (const child of condition.all) collectFacts(child, out);
+    return out;
+  }
+
+  if (isAny(condition) && Array.isArray(condition.any)) {
+    for (const child of condition.any) collectFacts(child, out);
+    return out;
+  }
+
+  if (isNot(condition)) {
+    collectFacts(condition.not, out);
+  }
+
+  return out;
 }

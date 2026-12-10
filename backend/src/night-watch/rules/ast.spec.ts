@@ -1,103 +1,104 @@
-import { parseLossless } from '../domain/json.js';
-import type { Operator } from '../domain/models.js';
-import {
-  collectConditionFacts,
-  evaluateCondition,
-  evaluateLeaf,
-} from './ast.js';
+import { describe, expect, it } from 'vitest';
 
-describe('strict rule operators', () => {
-  it.each<Operator>([
-    'eq',
-    'neq',
-    'gt',
-    'gte',
-    'lt',
-    'lte',
-    'in',
-    'not_in',
-    'contains_any',
-  ])('uses false for missing and null facts with %s', (op) => {
-    expect(evaluateLeaf(undefined, op, [])).toBe(false);
-    expect(evaluateLeaf(null, op, [])).toBe(false);
+import { JsonFloat } from '../domain/json.js';
+import { collectFacts, evalCondition, evalLeaf } from './ast.js';
+
+describe('strict operator semantics (SPEC_REFERENCE §8.2)', () => {
+  it('keeps booleans strictly distinct from integers', () => {
+    expect(evalLeaf(true, 'eq', 1)).toBe(false);
+    expect(evalLeaf(false, 'eq', 0)).toBe(false);
+    expect(evalLeaf(1, 'eq', true)).toBe(false);
+    // Type mismatch makes neq FALSE too
+    expect(evalLeaf(true, 'neq', 1)).toBe(false);
+    expect(evalLeaf(true, 'gt', 0)).toBe(false);
+    expect(evalLeaf(true, 'gte', 1)).toBe(false);
+    expect(evalLeaf(true, 'in', [1, 'true'])).toBe(false);
+    expect(evalLeaf(true, 'not_in', [1, 'true'])).toBe(true);
+    expect(evalLeaf(true, 'eq', true)).toBe(true);
+    expect(evalLeaf(true, 'neq', false)).toBe(true);
   });
 
-  it('keeps types strict and compares strings as written', () => {
-    expect(evaluateLeaf(true, 'eq', 1)).toBe(false);
-    expect(evaluateLeaf(true, 'neq', 1)).toBe(false);
-    expect(evaluateLeaf(true, 'eq', true)).toBe(true);
-    expect(evaluateLeaf(7000, 'eq', '7000')).toBe(false);
-    expect(evaluateLeaf('Cash', 'eq', 'cash')).toBe(false);
-    expect(evaluateLeaf('Cash', 'neq', ' Cash')).toBe(true);
-    expect(evaluateLeaf(1, 'neq', null)).toBe(false);
-    expect(evaluateLeaf(true, 'gte', 1)).toBe(false);
+  it('keeps strings strictly distinct from integers and case-sensitive', () => {
+    expect(evalLeaf('7000', 'eq', 7000)).toBe(false);
+    expect(evalLeaf(7000, 'eq', '7000')).toBe(false);
+    expect(evalLeaf('7000', 'neq', 7000)).toBe(false);
+    expect(evalLeaf('Dhaka', 'eq', 'dhaka')).toBe(false);
+    expect(evalLeaf('Dhaka', 'eq', 'Dhaka')).toBe(true);
+    expect(evalLeaf('Dhaka', 'eq', 'Dhaka ')).toBe(false);
   });
 
-  it('compares large integer literals exactly and requires integers for ordering', () => {
-    const large = parseLossless('9007199254740993');
-    const float = parseLossless('9007199254740993.0');
-    expect(evaluateLeaf(large, 'eq', 9007199254740993n)).toBe(true);
-    expect(evaluateLeaf(large, 'neq', 9007199254740992n)).toBe(true);
-    expect(evaluateLeaf(large, 'gt', 9007199254740992n)).toBe(true);
-    expect(evaluateLeaf(large, 'gte', large)).toBe(true);
-    expect(evaluateLeaf(large, 'lt', 9007199254740994n)).toBe(true);
-    expect(evaluateLeaf(large, 'lte', large)).toBe(true);
-    expect(evaluateLeaf(5, 'eq', 5n)).toBe(true);
-    expect(evaluateLeaf(float, 'eq', large)).toBe(true);
-    expect(evaluateLeaf(float, 'eq', 9007199254740992n)).toBe(false);
-    expect(evaluateLeaf(float, 'gte', large)).toBe(false);
-    expect(evaluateLeaf(large, 'gte', float)).toBe(false);
+  it('returns false on missing/null for every operator except is_missing', () => {
+    for (const op of ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'in', 'not_in', 'contains_any']) {
+      expect(evalLeaf(null, op, 1), `${op} on null`).toBe(false);
+      expect(evalLeaf(undefined, op, []), `${op} on undefined`).toBe(false);
+    }
+    expect(evalLeaf(null, 'is_missing', null)).toBe(true);
+    expect(evalLeaf(undefined, 'is_missing', null)).toBe(true);
+    // Empty string is PRESENT, not missing!
+    expect(evalLeaf('', 'is_missing', null)).toBe(false);
   });
 
-  it('handles membership, type mismatches and empty arrays', () => {
-    expect(evaluateLeaf(true, 'in', [1, 'true'])).toBe(false);
-    expect(evaluateLeaf(true, 'in', [1, true])).toBe(true);
-    expect(evaluateLeaf(true, 'not_in', [1])).toBe(true);
-    expect(evaluateLeaf(true, 'not_in', [true])).toBe(false);
-    expect(evaluateLeaf('', 'in', [])).toBe(false);
-    expect(evaluateLeaf('', 'not_in', [])).toBe(true);
-    expect(evaluateLeaf('', 'not_in', 'string')).toBe(false);
+  it('flips false-on-missing to true when wrapped in not', () => {
+    const cond = { not: { fact: 'f.last_memo', op: 'eq' as const, value: 'urgent' } };
+    expect(evalCondition(cond, () => null)).toBe(true);
   });
 
-  it('uses NFC and lower-case substring matching, including in Bangla', () => {
-    expect(
-      evaluateLeaf('\u09dcাকা CASH', 'contains_any', ['\u09a1\u09bcাকা cash']),
-    ).toBe(true);
-    expect(evaluateLeaf('\u09a1\u09bcাকা', 'contains_any', ['\u09dcাকা'])).toBe(
-      true,
-    );
-    expect(evaluateLeaf('text', 'contains_any', [''])).toBe(true);
-    expect(evaluateLeaf('', 'contains_any', [''])).toBe(true);
-    expect(evaluateLeaf('text', 'contains_any', [])).toBe(false);
-    expect(evaluateLeaf(10, 'contains_any', [''])).toBe(false);
-    expect(evaluateLeaf('text', 'contains_any', ['', 1])).toBe(false);
+  it('handles empty in / not_in and typed membership', () => {
+    expect(evalLeaf('NPSB', 'in', [])).toBe(false);
+    expect(evalLeaf('NPSB', 'not_in', [])).toBe(true);
+    expect(evalLeaf(null, 'not_in', [])).toBe(false);
+    expect(evalLeaf(1, 'in', ['1', true, 1])).toBe(true);
+    expect(evalLeaf(1, 'in', ['1', true])).toBe(false);
   });
 
-  it('distinguishes empty strings from missing values', () => {
-    expect(evaluateLeaf('', 'is_missing', null)).toBe(false);
-    expect(evaluateLeaf(null, 'is_missing', null)).toBe(true);
-    expect(evaluateLeaf(undefined, 'is_missing', null)).toBe(true);
+  it('handles empty all -> true and empty any -> false', () => {
+    expect(evalCondition({ all: [] }, () => null)).toBe(true);
+    expect(evalCondition({ any: [] }, () => null)).toBe(false);
   });
 
-  it('evaluates grouping and negation without losing the list of mentioned facts', () => {
-    const lookup = vi.fn(() => null);
-    const rule = {
+  it('handles contains_any with NFC Bangla text, empty list, empty string, and non-strings', () => {
+    // Decomposed (NFD) vs precomposed (NFC) Bangla "টাকা" / "কী"
+    const composed = 'জরুরী টাকা পাঠাও'.normalize('NFC');
+    const decomposed = 'জরুরী'.normalize('NFD');
+    expect(evalLeaf(composed, 'contains_any', [decomposed])).toBe(true);
+
+    // Case-insensitive ASCII
+    expect(evalLeaf('URGENT Cash Transfer', 'contains_any', ['cash'])).toBe(true);
+    // Empty list -> false
+    expect(evalLeaf('anything', 'contains_any', [])).toBe(false);
+    // "" element matches any present string
+    expect(evalLeaf('hello', 'contains_any', [''])).toBe(true);
+    expect(evalLeaf('', 'contains_any', [''])).toBe(true);
+    // Non-string fact -> false
+    expect(evalLeaf(123, 'contains_any', ['123'])).toBe(false);
+    expect(evalLeaf(null, 'contains_any', [''])).toBe(false);
+  });
+
+  it('compares bigints beyond 2^53 accurately and rejects JsonFloat', () => {
+    expect(evalLeaf(9007199254740993n, 'gt', 9007199254740992n)).toBe(true);
+    expect(evalLeaf(9007199254740993n, 'eq', 9007199254740993n)).toBe(true);
+    expect(evalLeaf(9007199254740993n, 'eq', 9007199254740992n)).toBe(false);
+    expect(evalLeaf(new JsonFloat('100.0', 100), 'gte', 100)).toBe(false);
+    expect(evalLeaf(100, 'gte', new JsonFloat('100.0', 100))).toBe(false);
+  });
+
+  it('collects referenced facts in depth-first first-appearance order without duplicates', () => {
+    const cond = {
       all: [
-        { not: { fact: 'f.alpha', op: 'neq' as const, value: 1 } },
+        { fact: 'f.mins_since_sim_swap', op: 'lte' as const, value: 60 },
+        { not: { fact: 'counterparty.is_new', op: 'eq' as const, value: false } },
         {
           any: [
-            { fact: 'f.beta', op: 'is_missing' as const, value: null },
-            { fact: 'f.gamma', op: 'eq' as const, value: true },
+            { fact: 'event.amount', op: 'gte' as const, value: 50000 },
+            { fact: 'f.mins_since_sim_swap', op: 'gte' as const, value: 0 },
           ],
         },
       ],
     };
-    expect(evaluateCondition({ all: [] }, lookup)).toBe(true);
-    expect(evaluateCondition({ any: [] }, lookup)).toBe(false);
-    expect(evaluateCondition(rule, lookup)).toBe(true);
-    expect(lookup.mock.calls).toEqual([['f.alpha'], ['f.beta']]);
-    const facts = new Set<string>(['f.gamma']);
-    collectConditionFacts(rule, facts);
-    expect([...facts]).toEqual(['f.gamma', 'f.alpha', 'f.beta']);
+    expect(collectFacts(cond)).toEqual([
+      'f.mins_since_sim_swap',
+      'counterparty.is_new',
+      'event.amount',
+    ]);
   });
 });

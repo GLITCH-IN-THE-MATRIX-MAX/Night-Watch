@@ -49,7 +49,9 @@ export class MalformedJsonError extends Error {}
 export function parseLossless(text: string): unknown {
   let parsed: unknown;
   try {
-    parsed = losslessParse(text, undefined, (value: string) => parseNumber(value));
+    parsed = losslessParse(text, undefined, (value: string) =>
+      parseNumber(value),
+    );
   } catch (cause) {
     throw new MalformedJsonError(String(cause));
   }
@@ -99,7 +101,8 @@ function serialiseValue(value: unknown, sortKeys: boolean): string {
     const keys = Object.keys(record).filter((key) => record[key] !== undefined);
     if (sortKeys) keys.sort();
     const parts = keys.map(
-      (key) => `${JSON.stringify(key)}:${serialiseValue(record[key], sortKeys)}`,
+      (key) =>
+        `${JSON.stringify(key)}:${serialiseValue(record[key], sortKeys)}`,
     );
     return `{${parts.join(',')}}`;
   }

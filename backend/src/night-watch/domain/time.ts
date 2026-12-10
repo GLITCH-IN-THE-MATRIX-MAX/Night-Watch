@@ -31,8 +31,10 @@ export function parseTs(value: unknown): number {
   const minute = Number(value.slice(14, 16));
   const second = Number(value.slice(17, 19));
 
-  if (month < 1 || month > 12 || day < 1 || day > 31) throw new BadTimestampError(value);
-  if (hour > 23 || minute > 59 || second > 59) throw new BadTimestampError(value);
+  if (month < 1 || month > 12 || day < 1 || day > 31)
+    throw new BadTimestampError(value);
+  if (hour > 23 || minute > 59 || second > 59)
+    throw new BadTimestampError(value);
 
   const utcMillis = Date.UTC(year, month - 1, day, hour, minute, second);
   if (Number.isNaN(utcMillis)) throw new BadTimestampError(value);
@@ -67,7 +69,8 @@ export function parseDateToDayNumber(value: unknown): number {
   const year = Number(value.slice(0, 4));
   const month = Number(value.slice(5, 7));
   const day = Number(value.slice(8, 10));
-  if (month < 1 || month > 12 || day < 1 || day > 31) throw new BadTimestampError(value);
+  if (month < 1 || month > 12 || day < 1 || day > 31)
+    throw new BadTimestampError(value);
 
   const utcMillis = Date.UTC(year, month - 1, day);
   const check = new Date(utcMillis);

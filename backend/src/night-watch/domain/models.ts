@@ -50,7 +50,10 @@ export type EventType = (typeof EVENT_TYPES)[number];
 
 export const EVENT_TYPE_SET: ReadonlySet<string> = new Set(EVENT_TYPES);
 
-export const MONEY_IN: ReadonlySet<string> = new Set([SALARY_CREDIT, REMITTANCE_IN]);
+export const MONEY_IN: ReadonlySet<string> = new Set([
+  SALARY_CREDIT,
+  REMITTANCE_IN,
+]);
 /** Also the "OUT4" group of the feature table. */
 export const MONEY_OUT: ReadonlySet<string> = new Set([
   TRANSFER,
@@ -59,7 +62,10 @@ export const MONEY_OUT: ReadonlySet<string> = new Set([
   BILL_PAY,
 ]);
 export const OUT4 = MONEY_OUT;
-export const MONEY_EVENTS: ReadonlySet<string> = new Set([...MONEY_IN, ...MONEY_OUT]);
+export const MONEY_EVENTS: ReadonlySet<string> = new Set([
+  ...MONEY_IN,
+  ...MONEY_OUT,
+]);
 
 // ---------------------------------------------------------------------------------------
 // Enumerations
@@ -73,15 +79,30 @@ export const SEGMENTS: ReadonlySet<string> = new Set([
   'EXPAT_FAMILY',
   'GENERAL',
 ]);
-export const AGE_BANDS: ReadonlySet<string> = new Set(['18-25', '26-35', '36-45', '46-59', '60+']);
-export const RAILS: ReadonlySet<string> = new Set(['NPSB', 'BEFTN', 'RTGS', 'INTERNAL']);
+export const AGE_BANDS: ReadonlySet<string> = new Set([
+  '18-25',
+  '26-35',
+  '36-45',
+  '46-59',
+  '60+',
+]);
+export const RAILS: ReadonlySet<string> = new Set([
+  'NPSB',
+  'BEFTN',
+  'RTGS',
+  'INTERNAL',
+]);
 export const ENTRY_MODES: ReadonlySet<string> = new Set(['ONLINE', 'POS']);
 export const VERDICTS: ReadonlySet<string> = new Set(['FRAUD', 'LEGIT']);
 
 export type Decision = 'APPROVE' | 'HOLD' | 'DECLINE';
 export type ResponseDecision = Decision | 'ACK';
 
-export const DECISIONS: ReadonlySet<string> = new Set(['APPROVE', 'HOLD', 'DECLINE']);
+export const DECISIONS: ReadonlySet<string> = new Set([
+  'APPROVE',
+  'HOLD',
+  'DECLINE',
+]);
 
 /** Severity used when several rules match and none stops: DECLINE > HOLD > APPROVE. */
 export const DECISION_SEVERITY: Readonly<Record<Decision, number>> = {
@@ -136,7 +157,12 @@ export const OPERATORS: ReadonlySet<string> = new Set([
   'is_missing',
 ]);
 
-export const NUMERIC_OPS: ReadonlySet<string> = new Set(['gt', 'gte', 'lt', 'lte']);
+export const NUMERIC_OPS: ReadonlySet<string> = new Set([
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+]);
 
 export interface LeafCondition {
   fact: string;
@@ -152,7 +178,8 @@ export interface AnyCondition {
 export interface NotCondition {
   not: Condition;
 }
-export type Condition = LeafCondition | AllCondition | AnyCondition | NotCondition;
+export type Condition =
+  LeafCondition | AllCondition | AnyCondition | NotCondition;
 
 export function isLeaf(c: Condition): c is LeafCondition {
   return typeof c === 'object' && c !== null && 'fact' in c;
