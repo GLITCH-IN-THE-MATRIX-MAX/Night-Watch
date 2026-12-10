@@ -59,6 +59,7 @@ interface ProviderEntry {
 }
 
 class PermanentProviderError extends Error {}
+class RateLimitProviderError extends Error {}
 
 function createGeminiProvider(
   name: string,
@@ -90,6 +91,9 @@ function createGeminiProvider(
 
       const text = await res.text();
       if (!res.ok) {
+        if (res.status === 429) {
+          throw new RateLimitProviderError(`${name} HTTP 429: ${text.slice(0, 200)}`);
+        }
         if (res.status === 401 || res.status === 403 || res.status === 404) {
           throw new PermanentProviderError(`${name} HTTP ${res.status}: ${text.slice(0, 200)}`);
         }
@@ -199,6 +203,7 @@ function createOpenAiCompatibleProvider(
 }
 
 const CIRCUIT_BREAKER_MS = 10 * 60 * 1000; // 10 minutes on billing/auth errors
+const RATE_LIMIT_COOLDOWN_MS = 60 * 1000; // 60 seconds cooldown on HTTP 429 quota spikes
 
 export class FallbackLlmClient implements LlmClient {
   private readonly providers: ProviderEntry[];
@@ -239,6 +244,8 @@ export class FallbackLlmClient implements LlmClient {
         errors.push(`${provider.name}: ${msg}`);
         if (err instanceof PermanentProviderError) {
           this.disabledUntil.set(provider.name, performance.now() + CIRCUIT_BREAKER_MS);
+        } else if (err instanceof RateLimitProviderError) {
+          this.disabledUntil.set(provider.name, performance.now() + RATE_LIMIT_COOLDOWN_MS);
         }
         throw err;
       }
@@ -290,25 +297,33 @@ function buildProvidersFromEnv(): ProviderEntry[] {
   const byKey = new Map<string, ProviderEntry[]>();
 
   const geminiEntries: ProviderEntry[] = [];
-  if (env.GEMINI_API_KEY?.trim()) {
-    const k1 = env.GEMINI_API_KEY.trim();
-    // Wave 1 slot A: gemini-2.5-flash with thinkingBudget=0 (fast ~0.8-1.5s, independent pool)
+  const k1 = env.GEMINI_API_KEY?.trim();
+  const k2 = env.GEMINI_API_KEY_2?.trim();
+  const k3 = env.GEMINI_API_KEY_3?.trim();
+
+  if (k1) {
+    // Wave 1 slot A: key #1 on gemini-2.5-flash (thinkingBudget=0, ~0.8-1.5s)
     geminiEntries.push(createGeminiProvider('gemini-1-25flash', k1, 'gemini-2.5-flash', true));
   }
-  if (env.GEMINI_API_KEY_2?.trim()) {
-    const k2 = env.GEMINI_API_KEY_2.trim();
-    // Wave 1 slot B: gemini-3.5-flash-lite on key #2 (different key + different model pool!)
+  if (k2) {
+    // Wave 1 slot B: key #2 on gemini-3.5-flash-lite (different key + different model pool!)
     geminiEntries.push(createGeminiProvider('gemini-2-lite', k2, 'gemini-3.5-flash-lite'));
   }
-  if (env.GEMINI_API_KEY?.trim()) {
-    const k1 = env.GEMINI_API_KEY.trim();
-    // Wave 2 fallback: gemini-3.5-flash-lite on key #1
+  if (k3) {
+    // Backup key #3 on gemini-2.5-flash (thinkingBudget=0, ~0.9s, independent quota)
+    geminiEntries.push(createGeminiProvider('gemini-3-25flash', k3, 'gemini-2.5-flash', true));
+  }
+  if (k3) {
+    geminiEntries.push(createGeminiProvider('gemini-3-lite', k3, 'gemini-3.5-flash-lite'));
+  }
+  if (k1) {
     geminiEntries.push(createGeminiProvider('gemini-1-lite', k1, 'gemini-3.5-flash-lite'));
   }
-  if (env.GEMINI_API_KEY_2?.trim()) {
-    const k2 = env.GEMINI_API_KEY_2.trim();
-    // Wave 2 fallback: gemini-3-flash-preview on key #2
+  if (k2) {
     geminiEntries.push(createGeminiProvider('gemini-2-3flash', k2, 'gemini-3-flash-preview'));
+  }
+  if (k3) {
+    geminiEntries.push(createGeminiProvider('gemini-3-3flash', k3, 'gemini-3-flash-preview'));
   }
   if (geminiEntries.length > 0) byKey.set('gemini', geminiEntries);
 
