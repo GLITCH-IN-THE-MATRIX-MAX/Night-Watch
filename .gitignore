@@ -1,0 +1,24 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# Secrets — never commit API keys
+.env
+.env.*
+!.env.example
+
+# Organizer-distributed contest material (kept locally in docs/, not redistributed)
+docs/*.pdf
+
+# OS / editor
+.DS_Store
+*.swp
+</content>
