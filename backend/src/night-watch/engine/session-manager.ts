@@ -42,6 +42,11 @@ function ack(): StoredResponse {
 @Injectable()
 export class SessionManager {
   private readonly sessions = new Map<string, Session>();
+  /** SESSION_STARTs whose ruleset is still compiling, so duplicates can join rather than race. */
+  private readonly starting = new Map<
+    string,
+    { canonical: string; promise: Promise<StoredResponse> }
+  >();
 
   constructor(private readonly rules: RulesEngine) {}
 
@@ -79,17 +84,40 @@ export class SessionManager {
   // -------------------------------------------------------------------------------------
 
   private async handleSessionStart(event: NwEvent): Promise<StoredResponse> {
+    const canonical = canonicalPayload(event.raw as Record<string, unknown>);
     const existing = this.sessions.get(event.sessionId);
+
     if (existing) {
-      // A duplicate SESSION_START replays its stored answer; a different payload conflicts.
       const stored = existing.storedFor(event.seq);
       if (stored) {
-        const canonical = canonicalPayload(event.raw as Record<string, unknown>);
+        // A duplicate replays its stored answer; a different payload conflicts.
         if (stored.canonical !== canonical) throw new ApiError(PAYLOAD_MISMATCH);
         return stored;
       }
+      // A SESSION_START under a seq this night has not answered yet. Hand it to the
+      // sequencer like any other event. Creating a second session here would silently
+      // replace a live night's ledger, history and freezes.
+      return existing.submit(event);
     }
 
+    // A duplicate that lands while the first one is still compiling finds no session yet,
+    // so without this it would compile again and overwrite the night a moment later.
+    const inProgress = this.starting.get(event.sessionId);
+    if (inProgress) {
+      if (inProgress.canonical !== canonical) throw new ApiError(PAYLOAD_MISMATCH);
+      return inProgress.promise;
+    }
+
+    const creation = this.createSession(event);
+    this.starting.set(event.sessionId, { canonical, promise: creation });
+    try {
+      return await creation;
+    } finally {
+      this.starting.delete(event.sessionId);
+    }
+  }
+
+  private async createSession(event: NwEvent): Promise<StoredResponse> {
     const config = event.raw.config as Record<string, unknown>;
     const ledger = new Ledger(
       accountsFromConfig(config),

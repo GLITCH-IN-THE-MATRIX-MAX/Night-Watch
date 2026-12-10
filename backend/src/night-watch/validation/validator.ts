@@ -19,7 +19,7 @@ import {
   UNKNOWN_ACCOUNT,
   UNKNOWN_TYPE,
 } from '../domain/errors.js';
-import { isJsonInteger } from '../domain/json.js';
+import { isJsonInteger, JsonFloat } from '../domain/json.js';
 import {
   EVENT_TYPE_SET,
   MONEY_EVENTS,
@@ -31,7 +31,12 @@ import { isValidDate, isValidTs, parseTs } from '../domain/time.js';
 import { ENVELOPE_KEYS, TYPE_SCHEMA, type FieldSpec } from './schema.js';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !(value instanceof JsonFloat)
+  );
 }
 
 /** Integer at or above a floor, exact for values beyond 2^53. */

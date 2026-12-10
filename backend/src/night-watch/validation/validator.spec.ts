@@ -126,6 +126,7 @@ describe('MALFORMED_JSON', () => {
     expectCode([1, 2, 3], 'MALFORMED_JSON', 400);
     expectCode('a string', 'MALFORMED_JSON', 400);
     expectCode(42, 'MALFORMED_JSON', 400);
+    expectCode(parseLossless('1.5'), 'MALFORMED_JSON', 400);
     expectCode(null, 'MALFORMED_JSON', 400);
   });
 });
@@ -183,6 +184,12 @@ describe('INVALID_FIELD', () => {
     // 1.5 is just as invalid.
     const fractional = JSON.stringify(transfer()).replace('"amount":15000', '"amount":1.5');
     expectCode(parseLossless(fractional), 'INVALID_FIELD', 400);
+  });
+
+  it('rejects parsed decimals in object and ruleset fields', () => {
+    const decimal = parseLossless('1.5');
+    expectCode(login({ customer: decimal }), 'INVALID_FIELD', 400);
+    expectCode(login({ type: 'RULES_UPDATE', rules: decimal }), 'INVALID_FIELD', 400);
   });
 
   it('rejects a boolean used as a number', () => {

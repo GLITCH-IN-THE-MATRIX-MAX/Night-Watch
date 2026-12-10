@@ -158,7 +158,7 @@ describe('stale copies', () => {
     await h.session.submit(event(3));
     expect(() => h.session.submit(event(2))).toThrowError(ApiError);
     try {
-      h.session.submit(event(2));
+      await h.session.submit(event(2));
     } catch (error) {
       expect((error as ApiError).code).toBe('STALE_SEQ');
       expect((error as ApiError).status).toBe(409);
@@ -170,7 +170,7 @@ describe('stale copies', () => {
     await h.session.submit(event(2));
     await h.session.submit(event(3));
     try {
-      h.session.submit(event(2, { ts: '2026-12-10T22:41:00+06:00' }));
+      await h.session.submit(event(2, { ts: '2026-12-10T22:41:00+06:00' }));
       throw new Error('expected a rejection');
     } catch (error) {
       // Different payload for an already-processed seq is a mismatch, not a stale copy.
@@ -207,7 +207,7 @@ describe('idempotency', () => {
     const h = harness();
     await h.session.submit(event(2));
     try {
-      h.session.submit(event(2, { geo: 'Khulna' }));
+      await h.session.submit(event(2, { geo: 'Khulna' }));
       throw new Error('expected a rejection');
     } catch (error) {
       expect((error as ApiError).code).toBe('PAYLOAD_MISMATCH');
@@ -230,7 +230,7 @@ describe('idempotency', () => {
     const h = harness({ gapTimeoutMs: 10_000 });
     void h.session.submit(event(4)).catch(() => undefined);
     try {
-      h.session.submit(event(4, { geo: 'Sylhet' }));
+      await h.session.submit(event(4, { geo: 'Sylhet' }));
       throw new Error('expected a rejection');
     } catch (error) {
       expect((error as ApiError).code).toBe('PAYLOAD_MISMATCH');
@@ -242,6 +242,115 @@ describe('idempotency', () => {
     await h.session.submit(event(2));
     await h.session.submit(event(2));
     expect(h.session.history.filter((e) => e.seq === 2)).toHaveLength(1);
+  });
+});
+
+describe('duplicates arriving mid-execution', () => {
+  /** A session whose executor blocks until the test lets it finish. */
+  function blockingHarness() {
+    const calls: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const session = new Session({
+      sessionId: 'S',
+      ledger: new Ledger([{ accountId: 'A', customerId: 'C', balance: 1_000n }], 5),
+      ruleset: EMPTY_RULESET,
+      gapTimeoutMs: 10_000,
+      executor: async (ev) => {
+        calls.push(ev.seq);
+        await gate;
+        return { status: 200, body: Object.freeze({ seq: ev.seq }) as never, canonical: '' };
+      },
+    });
+    session.recordProcessed(event(1), ackFor(1));
+    return { session, calls, release };
+  }
+
+  it('does not hang when a duplicate lands while the original is still executing', async () => {
+    const h = blockingHarness();
+    const original = h.session.submit(event(2));
+    // Let the dispatcher pick it up and park inside the executor.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.calls).toEqual([2]);
+
+    const duplicate = h.session.submit(event(2));
+    h.release();
+
+    const [a, b] = await Promise.all([original, duplicate]);
+    expect(b).toBe(a); // the same committed answer
+    expect(h.calls).toEqual([2]); // executed exactly once
+  });
+
+  it('rejects a conflicting payload for a seq that is mid-execution', async () => {
+    const h = blockingHarness();
+    const original = h.session.submit(event(2));
+    await new Promise((r) => setTimeout(r, 10));
+
+    try {
+      await h.session.submit(event(2, { geo: 'Barishal' }));
+      throw new Error('expected a rejection');
+    } catch (error) {
+      expect((error as ApiError).code).toBe('PAYLOAD_MISMATCH');
+    }
+    h.release();
+    await original;
+  });
+
+  it('does not strand later events behind the in-flight duplicate', async () => {
+    const h = blockingHarness();
+    const original = h.session.submit(event(2));
+    await new Promise((r) => setTimeout(r, 10));
+    const duplicate = h.session.submit(event(2));
+    const third = h.session.submit(event(3));
+    h.release();
+
+    await Promise.all([original, duplicate, third]);
+    expect(h.calls).toEqual([2, 3]);
+    expect(h.session.expectedSeq).toBe(4);
+  });
+});
+
+describe('an executor that throws', () => {
+  it('settles the waiters and keeps the night moving', async () => {
+    const calls: number[] = [];
+    const session = new Session({
+      sessionId: 'S',
+      ledger: new Ledger([{ accountId: 'A', customerId: 'C', balance: 1_000n }], 5),
+      ruleset: EMPTY_RULESET,
+      gapTimeoutMs: 1_000,
+      executor: async (ev) => {
+        calls.push(ev.seq);
+        if (ev.seq === 2) throw new Error('boom');
+        return { status: 200, body: Object.freeze({ seq: ev.seq }) as never, canonical: '' };
+      },
+    });
+    session.recordProcessed(event(1), ackFor(1));
+
+    const failed = await session.submit(event(2));
+    expect(failed.status).toBe(500);
+
+    // The sequence advanced, so the next event is still answered.
+    const next = await session.submit(event(3));
+    expect(next.status).toBe(200);
+    expect(calls).toEqual([2, 3]);
+  });
+
+  it('replays the same failure for a duplicate', async () => {
+    const session = new Session({
+      sessionId: 'S',
+      ledger: new Ledger([{ accountId: 'A', customerId: 'C', balance: 1_000n }], 5),
+      ruleset: EMPTY_RULESET,
+      gapTimeoutMs: 1_000,
+      executor: async () => {
+        throw new Error('boom');
+      },
+    });
+    session.recordProcessed(event(1), ackFor(1));
+    const first = await session.submit(event(2));
+    const second = await session.submit(event(2));
+    expect(second).toBe(first);
   });
 });
 

@@ -22,14 +22,17 @@ import { Ledger } from './ledger.js';
 export interface Deferred<T> {
   promise: Promise<T>;
   resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
 }
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
+    reject = rej;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 /** An event waiting in the reorder buffer, with everyone who is waiting for its answer. */
@@ -51,7 +54,15 @@ export class Session {
   /** seq 1 is SESSION_START and is processed by the request that creates the session. */
   private nextExpectedSeq = 2;
   private readonly pending = new Map<number, PendingSlot>();
-  private readonly inFlight = new Set<number>();
+  /**
+   * The seq currently being executed, with its waiters.
+   *
+   * This has to be a slot rather than a bare set: a duplicate that lands while the original
+   * is mid-execution finds nothing in `processed` (not committed yet) and nothing in
+   * `pending` (already popped), and would otherwise queue a second slot for a seq the
+   * dispatcher has already moved past -- a request that never answers.
+   */
+  private readonly inFlight = new Map<number, PendingSlot>();
   private readonly processed = new Map<number, StoredResponse>();
   private readonly skipped = new Set<number>();
   /** Processed events in seq order. Features read this; it never holds a duplicate. */
@@ -135,7 +146,7 @@ export class Session {
     }
 
     // Waiting in the buffer, or being executed right now: join the original's waiters.
-    const slot = this.pending.get(seq);
+    const slot = this.pending.get(seq) ?? this.inFlight.get(seq);
     if (slot) {
       if (slot.canonical !== canonical) throw new ApiError(PAYLOAD_MISMATCH);
       const waiter = deferred<StoredResponse>();
@@ -177,11 +188,24 @@ export class Session {
         this.clearGapTimer();
         const seq = this.nextExpectedSeq;
         this.pending.delete(seq);
-        this.inFlight.add(seq);
+        // Stays reachable for the whole await, so a duplicate landing mid-execution joins
+        // these waiters instead of queueing a slot nobody will ever drain.
+        this.inFlight.set(seq, slot);
 
         let response: StoredResponse;
         try {
           response = await this.execute(slot.event, this);
+        } catch (error) {
+          // An unexpected failure must not strand the waiters or wedge the night. Answer
+          // this event with a 500 and keep the sequence moving: one lost event is far
+          // cheaper than a session that never advances again.
+          // eslint-disable-next-line no-console
+          console.error(`[night-watch] seq ${seq} failed to execute`, error);
+          response = {
+            status: 500,
+            body: Object.freeze({ error: 'INTERNAL' }),
+            canonical: slot.canonical,
+          };
         } finally {
           this.inFlight.delete(seq);
         }

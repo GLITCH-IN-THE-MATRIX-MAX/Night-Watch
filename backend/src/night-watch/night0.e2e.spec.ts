@@ -1,13 +1,4 @@
-/**
- * Night 0 replayed over real HTTP, honouring the delivery waves in the fixture.
- *
- * The practice night is not the test set, so nothing here is hard-coded from its answers:
- * every expectation is read out of `fixtures/Night_Watch_Night_0.json` at run time.
- *
- * Rule-dependent fields (decision, reason_codes, matched_rules, facts on the money event)
- * are reported rather than asserted while the rules half is still the stub. The engine-owned
- * fields -- status, ordering, ACK shape, balance_after, idempotency -- are asserted hard.
- */
+/** Night 0 over HTTP with the published ASTs supplied by an offline LLM client. */
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -19,6 +10,40 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { AppModule } from '../app.module.js';
 import { parseLossless } from './domain/json.js';
+import { FallbackLlmClient, type LlmClient } from './rules/llm.js';
+
+// Both phrasings of R-ATO-02 translate to the same official AST.
+const offlineLlm: LlmClient = {
+  async completeJson(_systemPrompt, prompt) {
+    const recentSwap = { fact: 'f.mins_since_sim_swap', op: 'lte', value: 60 };
+    if (prompt.includes('failed to log in')) {
+      return JSON.stringify({
+        when: { all: [{ fact: 'f.failed_logins_45m', op: 'gte', value: 2 }, recentSwap] },
+        then: { decision: 'HOLD', reason: 'ACCOUNT_TAKEOVER', freeze: false },
+        stop: false,
+      });
+    }
+    if (prompt.includes('50000 Taka')) {
+      return JSON.stringify({
+        when: {
+          all: [
+            recentSwap,
+            { fact: 'counterparty.is_new', op: 'eq', value: true },
+            {
+              any: [
+                { fact: 'event.amount', op: 'gte', value: 50000 },
+                { fact: 'f.out_count_10m', op: 'gte', value: 1 },
+              ],
+            },
+          ],
+        },
+        then: { decision: 'DECLINE', reason: 'ACCOUNT_TAKEOVER', freeze: true },
+        stop: true,
+      });
+    }
+    throw new Error('Unexpected Night 0 rule');
+  },
+};
 
 interface Delivery {
   event: Record<string, unknown>;
@@ -48,7 +73,10 @@ describe('Night 0 replay over HTTP', () => {
   const answers = new Map<number, Answer>();
 
   beforeAll(async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(FallbackLlmClient)
+      .useValue(offlineLlm)
+      .compile();
     app = moduleRef.createNestApplication({ bodyParser: false });
     app.use(express.raw({ type: () => true, limit: '4mb' }));
     await app.init();
@@ -117,33 +145,19 @@ describe('Night 0 replay over HTTP', () => {
     expect(answers.size).toBe(night.deliveries.length);
   });
 
-  it('answers every delivery with the expected HTTP status', () => {
+  it('matches every graded field and supplies a money-event explanation', () => {
     for (const delivery of night.deliveries) {
       const seq = delivery.event.seq as number;
-      expect(answers.get(seq)?.status, `status for seq ${seq}`).toBe(delivery.status);
-    }
-  });
-
-  it('answers every non-money event with the exact ACK body', () => {
-    for (const delivery of night.deliveries) {
-      if (delivery.body.decision !== 'ACK') continue;
-      const seq = delivery.event.seq as number;
-      expect(answers.get(seq)?.body, `ACK body for seq ${seq}`).toEqual({
-        decision: 'ACK',
-        reason_codes: ['NONE'],
-        matched_rules: [],
-        actions: [],
-      });
-    }
-  });
-
-  it('processes the out-of-order wave in seq order, not arrival order', () => {
-    // Seq 4 was put on the wire before seq 3, and both must still be answered.
-    const ooo = night.deliveries.filter((d) => d.wave === 'ooo');
-    expect(ooo.length).toBeGreaterThan(0);
-    for (const delivery of ooo) {
-      const seq = delivery.event.seq as number;
-      expect(answers.get(seq)?.status, `seq ${seq} answered`).toBe(delivery.status);
+      const answer = answers.get(seq)!;
+      expect(answer.status, `status for seq ${seq}`).toBe(delivery.status);
+      if ('explanation' in delivery.body) {
+        const { explanation, ...actual } = answer.body;
+        const { explanation: _officialWording, ...expected } = delivery.body;
+        expect(explanation, `explanation for seq ${seq}`).toEqual(expect.stringMatching(/\S/));
+        expect(actual, `body for seq ${seq}`).toEqual(expected);
+      } else {
+        expect(answer.body, `body for seq ${seq}`).toEqual(delivery.body);
+      }
     }
   });
 
@@ -160,29 +174,5 @@ describe('Night 0 replay over HTTP', () => {
     const answer = await send(mutated);
     expect(answer.status).toBe(409);
     expect(answer.body).toEqual({ error: 'PAYLOAD_MISMATCH' });
-  });
-
-  it('reports how the money event compares with the official answer', () => {
-    const moneyDelivery = night.deliveries.find((d) => d.body.balance_after !== undefined);
-    if (!moneyDelivery) return;
-    const seq = moneyDelivery.event.seq as number;
-    const actual = answers.get(seq)?.body ?? {};
-    const expectedBody = moneyDelivery.body;
-
-    // Owned by this half: the money event must still carry a balance and an explanation,
-    // whatever the rules decided. The full field-by-field comparison belongs in the
-    // post-merge run, once the real rules engine is wired in.
-    expect(actual).toHaveProperty('balance_after');
-    expect(actual).toHaveProperty('explanation');
-
-    const differences = Object.keys(expectedBody).filter(
-      (key) => JSON.stringify(actual[key]) !== JSON.stringify(expectedBody[key]),
-    );
-    // eslint-disable-next-line no-console
-    console.log(
-      `[night 0] seq ${seq} differs from the official answer on: ${
-        differences.length ? differences.join(', ') : 'nothing'
-      } (expected while the rules half is stubbed)`,
-    );
   });
 });

@@ -35,6 +35,12 @@ export class DecideController {
       const raw = request.body;
       const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : '';
       const parsed = parseLossless(text);
+      if (parsed !== null && typeof parsed === 'object') {
+        const envelope = parsed as Record<string, unknown>;
+        if (typeof envelope.session_id === 'string') response.locals.session_id = envelope.session_id;
+        if (typeof envelope.seq === 'number') response.locals.seq = envelope.seq;
+        if (typeof envelope.type === 'string') response.locals.type = envelope.type;
+      }
 
       const event = validateEvent(parsed);
       const answer: StoredResponse = await this.sessions.handle(event);

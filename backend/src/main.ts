@@ -22,6 +22,21 @@ async function bootstrap(): Promise<void> {
     bodyParser: false,
     logger: ['error', 'warn', 'log'],
   });
+  app.use((req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const start = performance.now();
+    res.once('finish', () => {
+      console.log(JSON.stringify({
+        method: req.method,
+        path: req.path,
+        session_id: res.locals.session_id ?? null,
+        seq: res.locals.seq ?? null,
+        type: res.locals.type ?? null,
+        status: res.statusCode,
+        latency_ms: Math.round(performance.now() - start),
+      }));
+    });
+    next();
+  });
   app.use(express.raw({ type: () => true, limit: '4mb' }));
   app.enableShutdownHooks();
   const port = Number(process.env.PORT ?? 3000);
